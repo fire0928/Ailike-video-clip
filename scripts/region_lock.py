@@ -28,7 +28,7 @@ CN_STREET_ANCHOR = (
     "electric scooters parked along the curb, Chinese signage, everyday Chinese urban life. "
     "Modern Chinese architecture and contemporary Chinese street furniture, "
     "clean paved sidewalk, Chinese city road markings. "
-    "Photorealistic contemporary Chinese city, cool blue dusk sky with warm orange lamp glow."
+    "A contemporary Chinese city, cool blue dusk sky with warm orange lamp glow."
 )
 
 # 室内锚：🔴 纯正向，一个负面词都不写。
@@ -43,8 +43,13 @@ CN_SHOP_ANCHOR = (
     "tubes, a smooth gray cement or terrazzo floor, plain metal shelving and simple wooden "
     "furniture, ordinary Chinese signage in simplified Chinese characters, everyday working "
     "Chinese objects, even functional overhead light. "
-    "Photorealistic contemporary Chinese interior, cool neutral daylight-white lighting, "
-    "documentary film still, natural colour."
+    # 🔴 2026-11-19 修：原来尾句写死 "Photorealistic … documentary film still, natural colour"，
+    #    而且前半句写死 "cool neutral daylight-white lighting"。
+    #    于是 3D 动画 / 赛博朋克夜戏的首帧一开头就被要求「照片写实 + 白天白光」，
+    #    和后面的 "night, heavy rain, cyan neon" 直接打架，实测整集被拉成照片写实。
+    #    锚的职责只有「这是中国当代的普通室内」——媒介（写实/3D）交给项目 style_lock，
+    #    灯光交给场景自己的 light 字段。
+    "An everyday contemporary Chinese interior."
 )
 
 SCENE_ANCHOR_PRESETS = {
@@ -146,7 +151,9 @@ _INTERIOR_SCENE_PREFIX = (
     "Everything visible in frame belongs to this same one enclosed room. "
     "Plain walls, a ceiling with exposed white fluorescent tubes, a smooth cement floor, "
     "ordinary Chinese working furniture and even functional overhead light. "
-    "Photorealistic contemporary Chinese interior, documentary film still."
+    # 🔴 2026-11-19：去掉了 "Photorealistic … documentary film still"（媒介词，
+    #    会让 3D 动画 / 插画风项目被强制拉成照片写实）。地域锚只锁地域。
+    "An everyday contemporary Chinese interior."
 )
 
 

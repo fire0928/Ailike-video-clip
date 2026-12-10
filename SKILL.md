@@ -1,16 +1,18 @@
 ---
 name: agnes-clip
-description: 把创意或剧本做成多镜头短剧，支持分镜、角色和场景资产、逐镜首帧、Agnes 或 Ark·Seedance 视频、配乐字幕与合成。用户要求做短剧、续作、生成视频首帧或管理 Agnes Clip 项目时使用。Codex 新生成的首帧使用内置 GPT Image。
+description: 把创意或剧本做成多镜头短剧，支持分镜、角色和场景资产、逐镜首帧、Agnes 或 Ark·Seedance 或第三方特惠中转视频、配乐字幕与合成。用户要求做短剧、续作、生成视频首帧或管理 Ailike Video Clip 项目时使用。Codex 新生成的首帧使用内置 GPT Image。
 metadata:
   display_name: 一句话成片
   display_name_en: One-Line to Clip
-  description_zh: 一句话创意自动做成有对白、会说话的竖屏短剧。全流程 15 步：写剧本、分镜、角色定妆、场景板、逐镜首帧、批量出视频、配乐音效字幕、合成成片，人脸全程锁死不怕换脸。视频走云端算力，不占本地显卡。适合做催泪短剧、漫剧、系列连续剧，也支持同系列多集复用同一张脸。
-  description_en: Turn a one-line idea into a vertical short drama with real dialogue. A 15-stage pipeline handles scripting, storyboarding, character sheets, scene boards, first frames, batch video generation, music, sound effects, subtitles and final cut — with character faces locked across every shot so nobody switches faces mid-story. Video runs on cloud GPUs, so no local hardware needed. Great for tearjerkers, anime shorts and serialized episodes that reuse the same face across episodes.
+  description_zh: 【Ailike Video Clip】一句话创意自动做成有对白、会说话的竖屏短剧。全流程 15 步：写剧本、分镜、角色定妆、场景板、逐镜首帧、批量出视频、配乐音效字幕、合成成片，人脸全程锁死不怕换脸。按视频模型自动切换镜头语言（SD / magi2 / happywan / Agnes 各有方言），支持 45 秒长镜头尾帧接力。视频走云端算力，不占本地显卡。适合做催泪短剧、漫剧、系列连续剧，也支持同系列多集复用同一张脸。
+  description_en: [Ailike Video Clip] Turn a one-line idea into a vertical short drama with real dialogue. A 15-stage pipeline handles scripting, storyboarding, character sheets, scene boards, first frames, batch video generation, music, sound effects, subtitles and final cut — with character faces locked across every shot so nobody switches faces mid-story. Camera language adapts to each video model (SD / magi2 / happywan / Agnes); 45-second long takes are supported via last-frame handoff. Video runs on cloud GPUs, so no local hardware needed. Great for tearjerkers, anime shorts and serialized episodes that reuse the same face across episodes.
   agent_created: true
-  version: 2.2.2
+  version: 2.3.0
 ---
 
-# Agnes Clip · 一句话成片
+# Ailike Video Clip · 一句话成片
+
+> 由广州爱莱客智能科技有限公司出品。技术调用名仍为 `agnes-clip`（保证已有快捷指令与配置兼容），产品品牌为 Ailike Video Clip，仓库 `fire0928/Ailike-video-clip`。
 
 ## Codex 工作流
 
@@ -579,6 +581,13 @@ python scripts/ac.py setup            # 交互里把「视频模型」改成 agn
 ep11 实测把这条界线划死了：31 镜对话戏全套按"禁止切镜"写 →
 一集全是中景两人说话、**特写 0 镜**，观众直接说「对话的时候要有特写镜头」
 「镜头语言还是过于死板」。短剧流请看 `camera_language.md` 第二节。
+
+🔴 **不同视频模型吃不同的运镜方言**（2026-12-10）：上表是 Agnes 主线的写法。
+走 newapi 中转的 sd2.5 / 万象 / MAGI-2 不能照抄——sd2.5 一镜塞多运镜必糊、
+MAGI-2 要写时间戳分镜脚本。提交时 `ac.py` 会按当前档位自动注入对应方言
+（真源 `scripts/model_prompts.py`，详解 `references/model_prompts.md`）。
+「画面不动感/表情呆滞」的解法是**一个主运镜 + 物理受力链 + 肌肉顺序表演**，
+不是堆运镜、不是堆形容词。
 
 ### 🔴 镜头语言的地基是场景板（ep07 / ep12 血泪）
 
@@ -2260,6 +2269,7 @@ python <skill-creator>/scripts/quick_validate.py <skill目录>   # 必须输出 
 | `references/story_design.md` | 为什么 AI 写的剧本没逻辑：logline / 情绪曲线 / 母题回环 |
 | `references/camera_setups.md` | 三机位法、轴线、越轴症状、分镜自查清单 |
 | `references/camera_language.md` | 12 种运镜英文写法、6 套组合公式、航拍与特写的安全边界 |
+| **`references/model_prompts.md`** | **分模型提示词方言**：sd2.5 / 万象 / MAGI-2 各自的运镜·表演·分镜写法，「镜头死板/表情呆滞」的解法，时长分档与 45s 接力 |
 | `references/micro_expression.md` | 眼神 / 笑意 / 呼吸微表情库，5 套情绪模板 |
 | `references/face_lock.md` | 锁脸方法论与漂移实测数据、尾帧桥接 |
 | `references/ending_modes.md` | 结尾动作高潮模式库（10 个：拥抱/挨打/揪耳朵/扛木头/扫地/泼水/挥手回头/点灯/鞠躬/接电话） |

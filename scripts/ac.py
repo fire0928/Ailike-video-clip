@@ -870,7 +870,9 @@ def video_tier_list(cfg):
         #    把档里写的 ratio / resolution / generate_audio / watermark 全丢了，
         #    档级配置形同虚设，一律回落到顶层 video.ark 块（2026-11-13）。
         for k in ("ratio", "resolution", "generate_audio", "watermark",
-                  "concurrency", "api_version"):
+                  "concurrency", "api_version",
+                  # newapi 通道档级字段（2026-12-10）：图床令牌 / 首尾帧开关 / 分组
+                  "access_token", "first_image", "group", "provider_options"):
             if t.get(k) not in (None, ""):
                 d[k] = t[k]
         out.append(d)
@@ -1448,6 +1450,10 @@ def _submit_on_tier(cfg, tier, prompt, seconds, aspect_ratio,
         return _ark_submit(cfg, tier, prompt, seconds, aspect_ratio,
                            first_frame, last_frame, images, audios, seed,
                            quick=quick, max_attempts=max_attempts)
+    if _tier_is_newapi(tier):
+        return _newapi_submit(cfg, tier, prompt, seconds, aspect_ratio,
+                              first_frame, last_frame, images, audios, seed,
+                              quick=quick, max_attempts=max_attempts)
     a = cfg["agnes"]
     payload = _video_payload(cfg, _tier_model(cfg, tier), prompt, seconds, aspect_ratio,
                              first_frame, last_frame, images, audios, seed)
@@ -1502,6 +1508,302 @@ def _submit_on_tier(cfg, tier, prompt, seconds, aspect_ratio,
             info("  提交异常（%s），%ds 后重试" % (str(e)[:120], wait))
             time.sleep(wait)
     raise SubmitError(last)
+
+
+# ----------------------------------------------------------------------------- new-api 中转（OpenAI Videos 兼容）
+# v2.3.0：通用 new-api 中转视频通道（如 model.aihubkit.com / aihubkit 系列）。
+# 与 Agnes / Ark 的关键差异（写代码前先看清楚，别照抄）：
+#   1. 端点：POST {endpoint}/v1/videos 提交，GET {endpoint}/v1/videos/{task_id} 轮询。
+#      鉴权：Authorization: Bearer <key>（与 Agnes 一样）。
+#   2. 提交体不是 Agnes 的 size/seconds/mode，而是：
+#        {"model": "...", "prompt": "...", "resolution": "1080p",
+#         "duration": 5, "ratio": "9:16"}
+#      resolution 按模型来：magi-2_k1 只收 1080p；muse-video 等只收 720p。
+#      写错报 invalid_resolution。从 tier.resolution 读，别硬编码。
+#   3. 🔴 首帧/参考图（2026-12-10 读官方文档 + 实测校正，之前判断错了）：
+#      官方 apifox: https://86bdknokqu.apifox.cn/499639402e0（全参）
+#                https://86bdknokqu.apifox.cn/514901345e0（首尾帧）
+#      - 首尾帧字段是 `first_image` / `last_image`（不是 first_frame/image！）；
+#        参考图字段是 `referenceImages`（数组，最多 9-30 张）。
+#      - 🔴 首尾帧与 ratio 互斥：官方文档说传了首尾帧就不能传 ratio。
+#        实测 magi-2_k1 带 ratio 也能过，但为稳妥按文档走：有首帧时不发 ratio。
+#      - 🔴 所有素材必须是公网 http(s) URL，base64 data URI 会被拒
+#        （first_image must be a valid HTTP or HTTPS URL）。
+#        所以需要图床：配置了 access_token 走平台自带临时图床，否则走 frame_upload 命令。
+#      - 支持情况实测（video_特惠分组）：
+#        magi-2_k1 支持 first_image/last_image/referenceImages；
+#        muse-video / happywan_k1 / sd-fast_v1 支持 referenceImages，
+#        但 first_image 报 "not supported by this video model"。
+#        → 锁脸优先用 magi-2_k1 的首尾帧；其它模型用 referenceImages 做弱参考。
+#   4. 轮询返回 status=queued/in_progress/completed/failed，progress 0-100，
+#      completed 时 url 给片源。in_progress 需映射成 running。
+#   5. 🔴 片源 URL 必须带 key 才下得下来（无鉴权 404），且会 307 跳转。
+#      download_file 不带鉴权头，所以这里单独用 newapi_download()。
+#      fee 字段是本次扣费金额（实测 5s muse-video = 0.15，与 $0.03/秒对上）。
+#   6. key 绑定分组（如 video_特惠），只能调该分组的模型，其它模型报
+#      model_not_found / No available channel ... under group xxx。
+#      可见模型用 GET /v1/models 探。
+
+def _tier_is_newapi(tier):
+    """是否 new-api 中转档：provider=newapi，或模型名在 newapi 常见命名里且端点非 agnes/ark。"""
+    if not tier:
+        return False
+    prov = str(tier.get("provider") or "").strip().lower()
+    if prov in ("newapi", "new-api", "ailike", "ailike-video", "openai-video", "中转"):
+        return True
+    model = str(tier.get("model") or "").strip().lower()
+    if model.startswith(("ep-", "cgt-", "agnes-")):
+        return False
+    base = str(tier.get("endpoint") or "").rstrip("/").lower()
+    if "agnes-ai" in base or "volces.com" in base or "bytepluses.com" in base:
+        return False
+    # 端点带 /v1 且配置里显式声明了 group 的，视为 newapi
+    if tier.get("group") and base.endswith("/v1"):
+        return True
+    return False
+
+
+def _newapi_upload_image(path_or_uri, tier, cfg=None):
+    """把本地图片/base64 转成公网 URL，供 newapi 首帧/参考图使用。
+
+    两级策略（按优先级）：
+      1. tier.access_token 配了 → 走平台自带临时图床 /v1/temporary-files
+         （申请预签名地址 → PUT 上传 → 返回 GET URL，签名有效期 600s）。
+         注意图床要的是「访问令牌」，跟视频 API key 不是一回事，得单独配。
+      2. 全局 agnes.frame_upload 命令 → 复用现有 shell 上传通道。
+
+    已是 http(s) URL 的直接原样返回。失败返回 None（调用方降级成不带首帧）。
+    """
+    if not path_or_uri:
+        return None
+    s = str(path_or_uri)
+    if s.startswith("http://") or s.startswith("https://"):
+        return s
+    # 策略2：现有 frame_upload 命令（吃本地路径）
+    a = (cfg or {}).get("agnes") or {}
+    up = (a.get("frame_upload") or "").strip()
+    if up and not s.startswith("data:"):
+        import shlex
+        try:
+            parts = shlex.split(up, posix=(os.name != "nt"))
+            parts = [p.replace("{file}", s) for p in parts]
+            p = subprocess.run(parts, shell=False, capture_output=True, text=True, timeout=300)
+            out = (p.stdout or "").strip()
+            url = out.splitlines()[-1].strip() if out else ""
+            if url.startswith("http"):
+                return url
+        except Exception:
+            pass
+    # 策略1：平台临时图床（需要 access_token）
+    token = str(tier.get("access_token") or a.get("newapi_access_token") or "").strip()
+    if not token:
+        return None
+    base = str(tier.get("endpoint") or "").rstrip("/")
+    if base.endswith("/v1/videos"):
+        base = base[:-len("/videos")]
+    if base.endswith("/v1"):
+        base = base[:-3]
+    try:
+        raw = None
+        ctype = "image/jpeg"
+        if s.startswith("data:"):
+            import base64 as _b64
+            head, _, b64data = s.partition(",")
+            ctype = head.split(":")[-1].split(";")[0] or "image/jpeg"
+            raw = _b64.b64decode(b64data)
+            ext = ".png" if "png" in ctype else ".jpg"
+        elif os.path.isfile(s):
+            raw = open(s, "rb").read()
+            ext = os.path.splitext(s)[1] or ".jpg"
+            ctype = "image/png" if ext.lower() == ".png" else "image/jpeg"
+        else:
+            return None
+        req_url = base + "/v1/temporary-files"
+        body = json.dumps({"filename": "frame" + ext, "content_type": ctype,
+                           "size": len(raw)}).encode()
+        req = urllib.request.Request(
+            req_url, data=body, method="POST",
+            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            d = json.loads(r.read().decode())
+        info_data = (d.get("data") or {})
+        upload_url = info_data.get("upload_url")
+        get_url = info_data.get("url")
+        if not upload_url or not get_url:
+            return None
+        # PUT 直传 S3
+        ureq = urllib.request.Request(upload_url, data=raw, method="PUT",
+                                      headers={"Content-Type": ctype})
+        with urllib.request.urlopen(ureq, timeout=120) as r:
+            r.read()
+        info("  newapi 首帧已上传临时图床（%ss 有效）"
+             % info_data.get("expires_in", 600))
+        return get_url
+    except Exception as e:
+        info("  newapi 图床上传失败：%s（降级为不带首帧）" % str(e)[:120])
+        return None
+
+
+def _newapi_payload(tier, prompt, seconds, aspect_ratio,
+                    first_frame=None, last_frame=None, images=None):
+    """new-api 视频提交体。首帧走 first_image/last_image，参考图走 referenceImages。
+
+    🔴 素材必须是公网 URL——调用方负责先用 _newapi_upload_image 转好。
+    """
+    ratio = (tier.get("ratio") or aspect_ratio or "9:16").strip() or "9:16"
+    res = str(tier.get("resolution") or "720p").strip().lower()
+    if res not in ("480p", "720p", "1080p", "2k", "4k", "768p"):
+        res = "720p"
+    payload = {
+        "model": tier.get("model") or "muse-video",
+        "prompt": prompt,
+        "resolution": res,
+        "duration": int(max(1, int(seconds))),
+    }
+    first = first_frame
+    last = last_frame
+    refs = list(images or [])
+    # 首尾帧：模型支持才发（tier.first_image=True 显式声明，或模型名命中已知支持的）
+    model = str(payload["model"]).lower()
+    support_first = bool(tier.get("first_image")) or ("magi" in model) or ("minimax" in model) or ("h3" in model)
+    if support_first and (first or last):
+        # 官方：传首尾帧则不能传 ratio → 这里不发 ratio
+        if first:
+            payload["first_image"] = first
+        if last:
+            payload["last_image"] = last
+    else:
+        payload["ratio"] = ratio
+        # 参考图走 referenceImages（所有模型都收）
+        if first:
+            refs.insert(0, first)
+        if last:
+            refs.append(last)
+        if refs:
+            payload["referenceImages"] = refs[:30]
+    return payload
+
+
+def _newapi_submit(cfg, tier, prompt, seconds, aspect_ratio,
+                   first_frame=None, last_frame=None, images=None,
+                   audios=None, seed=None, quick=False, max_attempts=None):
+    """new-api 中转提交通道。返回 {"id"/"video_id": task_id}，与 Agnes 一致。"""
+    a = cfg["agnes"]
+    base = str(tier.get("endpoint") or "").rstrip("/")
+    if base.endswith("/v1/videos"):
+        base = base[:-len("/videos")]
+    url = base + "/videos"
+    if not url.startswith("http"):
+        raise SubmitError("newapi 通道端点无效：%s（应形如 https://xxx/v1）" % base)
+    headers = _tier_headers(tier, cfg)
+    # 🔴 分模型 / 分时长的提示词方言（2026-12-10）：
+    #    不同模型吃不同的运镜/表演/分镜写法，Agnes 那套「平铺形容词」套到
+    #    sd2.5 上就是「镜头死板、表情呆滞」。这里按当前档的模型 + 时长自动注入。
+    #    配置开关 video.prompt_directive=false 可整体关掉。
+    final_prompt = prompt
+    if (cfg.get("video") or {}).get("prompt_directive", True):
+        try:
+            import model_prompts
+            directive = model_prompts.build_video_directive(tier, seconds, None)
+            if directive:
+                final_prompt = prompt.strip() + "\n\n" + directive
+                info("  提示词方言: %s → %s（%ss）"
+                     % (model_prompts.model_family(tier),
+                        model_prompts.video_length_class(seconds), seconds))
+        except Exception as e:
+            info("  提示词方言注入失败（忽略，用原文）: %s" % str(e)[:100])
+    # 🔴 首帧/参考图必须先转公网 URL（通道只收 URL，不收 base64）
+    first_url = _newapi_upload_image(first_frame, tier, cfg) if first_frame else None
+    last_url = _newapi_upload_image(last_frame, tier, cfg) if last_frame else None
+    refs_url = [_newapi_upload_image(x, tier, cfg) for x in (images or [])]
+    refs_url = [x for x in refs_url if x]
+    payload = _newapi_payload(tier, final_prompt, seconds, aspect_ratio,
+                              first_url, last_url, refs_url)
+    if max_attempts is not None:
+        attempts = max(1, int(max_attempts))
+    else:
+        attempts = 2 if quick else int(a.get("submit_attempts", 8))
+    last = ""
+    for i in range(attempts):
+        try:
+            d = http_json(url, payload, headers=headers, timeout=90)
+            # 成功：拿到 task_id / id
+            if d.get("task_id") or d.get("id"):
+                return d
+            # 业务错误：new-api 把错误放在顶层 code/message 或 error 里
+            last = json.dumps(d, ensure_ascii=False)[:500]
+            break
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "ignore")
+            last = "HTTP %s: %s" % (e.code, body[:400])
+            if e.code in (400, 401, 403, 404):
+                break
+            if attempts <= 1:
+                break
+            wait = min(60, 2 * (2 ** i))
+            info("  newapi 提交失败（HTTP %s），%ds 后重试（%d/%d）" % (e.code, wait, i + 1, attempts))
+            time.sleep(wait)
+        except Exception as e:
+            last = str(e)
+            low = str(e).lower()
+            if any(k in low for k in ("timed out", "timeout", "connection reset",
+                                      "eof occurred", "connection aborted",
+                                      "remotedisconnected", "broken pipe")):
+                raise SubmitUncertain(
+                    "newapi 提交结果未知（%s）——服务端可能已建任务并扣费，"
+                    "请先去后台确认，不要直接重提" % str(e)[:120])
+            if attempts <= 1:
+                break
+            wait = min(60, 2 * (2 ** i))
+            info("  newapi 提交异常（%s），%ds 后重试" % (str(e)[:120], wait))
+            time.sleep(wait)
+    raise SubmitError(last)
+
+
+def newapi_video_status(cfg, tier, task_id):
+    """轮询 new-api 中转任务，归一化成 {status, url, progress, error}。"""
+    if isinstance(tier, int):
+        tier = _tier_at(cfg, tier)
+    base = str((tier or {}).get("endpoint") or "").rstrip("/")
+    if base.endswith("/v1/videos"):
+        base = base[:-len("/videos")]
+    headers = _tier_headers(tier, cfg)
+    url = base + "/videos/" + task_id
+    _old_to = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(30)
+    try:
+        d = http_json(url, headers=headers, timeout=45)
+    finally:
+        socket.setdefaulttimeout(_old_to)
+    st = str(d.get("status") or "").lower()
+    norm = {"queued": "queued", "running": "running", "pending": "queued",
+            "in_progress": "running", "processing": "running",
+            "completed": "completed", "succeeded": "completed", "success": "completed",
+            "failed": "failed", "cancelled": "failed"}.get(st, st or "pending")
+    out = {"status": norm, "video_id": task_id, "id": task_id}
+    if norm == "completed":
+        out["url"] = d.get("url") or d.get("video_url")
+        if d.get("fee") is not None:
+            out["fee"] = d.get("fee")
+    if norm == "failed":
+        err = d.get("error") or {}
+        out["error"] = (err.get("message") if isinstance(err, dict) else str(err)) \
+            or d.get("message") or json.dumps(d, ensure_ascii=False)[:400]
+    if "progress" in d:
+        out["progress"] = d.get("progress")
+    return out
+
+
+def newapi_download(url, dst, tier, cfg=None, timeout=600):
+    """下载 new-api 片源：必须带 key（无鉴权 404），urllib 自动跟随 307。"""
+    headers = _tier_headers(tier, cfg)
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    with open(dst, "wb") as f:
+        f.write(raw)
+    return len(raw)
 
 
 # ----------------------------------------------------------------------------- ark / Seedance (火山引擎)
@@ -1812,6 +2114,8 @@ def agnes_video_status(cfg, video_id, tier_idx=None):
     # 🔴 v2.2.0：Ark 通道走自己的轮询端点，返回归一化后的 status/url
     if _tier_is_ark(tier):
         return ark_video_status(cfg, tier, video_id)
+    if _tier_is_newapi(tier):
+        return newapi_video_status(cfg, tier, video_id)
     base = _tier_base(cfg, tier)
     host = base[:-3] if base.endswith("/v1") else base
     headers = _tier_headers(tier, cfg)
@@ -3044,6 +3348,36 @@ def _is_animal_character(desc):
               "antelope", "gazelle", "bison", "buffalo", "llama", "alpaca",
               "camel", "donkey", "mule", "koala", "wombat", "kangaroo",
               "raccoon", "badger", "weasel", "otter", "seal", "walrus"):
+        # 🔴 2026-11-19 修：原来是裸子串匹配，形容「matte cream-white ceRAMic」的
+        #    "ram"（公羊）让一只陶瓷小机器人被判成拟人动物，接着走动物分支
+        #    写出 "furry animal paw" / 动物设定卡。改成整词匹配：
+        #    前后都不能再跟拉丁字母，ceramic / program / detail 这类词就不会误伤。
+        ww = w.strip()
+        if ww and re.search(r"(?<![a-z])%s(?![a-z])" % re.escape(ww), d):
+            return True
+    return False
+
+
+def _is_robot_character(desc):
+    """这个角色是不是**机械/机器人**（既不是真人，也不是拟人动物）。
+
+    🔴 坑（实测「小豆豆卖电脑」ep01，2026-11-19）：
+       蛋形小机器人的 desc 里既没有动物词、也没有 "man/woman/worker" 这类人类泛称，
+       于是所有分支都判成「普通人」：
+         · char-gen 硬写 "Character reference portrait of an East Asian Chinese person"
+           + "East Asian facial features, black hair, dark eyes, natural skin texture"
+           → 一只陶瓷小机器人被画成了一张人脸；
+         · 设定卡的 who 也写死 "East Asian Chinese person"，多格卡里每格都是人脸；
+         · no_faces 极近景落进 animals 分支，写出 "furry animal paw"。
+       机器人必须单独一条分支，只描述机械结构，一个「人」字都不提。
+    """
+    d = (desc or "").lower()
+    # 先排除动物：机器猫、机器狗这类仍按动物处理更安全
+    if _is_animal_character(desc):
+        return False
+    for w in ("robot", "droid", "android", "mecha", "automaton",
+              "machine body", "mechanical body", "cyborg",
+              "机器人", "机械人", "机甲"):
         if w in d:
             return True
     return False
@@ -3062,6 +3396,9 @@ def _is_human_character(desc):
     d = (desc or "").lower()
     # 先排除动物（描述里出现动物词就不是人类）
     if _is_animal_character(desc):
+        return False
+    # 机器人也不是人（否则会被加上「人脸/人体皮肤」的定性句）
+    if _is_robot_character(desc):
         return False
     # 🔴 强人类标记优先（实测 ep05）：
     #    「a real human being」是**明确声明**，比任何泛称都可靠。
@@ -3087,7 +3424,45 @@ def _is_human_character(desc):
     return False
 
 
-def _species_clause(desc, who="East Asian Chinese person"):
+def project_style(paths):
+    """项目级画风锁（project.json 的 style_lock），空字符串表示不锁。
+
+    🔴 2026-11-19（「小豆豆卖电脑」ep01 实测）：镜头表里明明写了「3D 动画 + 赛博朋克」，
+    但那个 style 字段**不参与任何提示词生成**——画风全靠模型自由发挥：
+      · char-gen 的真人分支写死 "photorealistic cinematic look, natural skin texture"；
+      · scene-gen 写死 "Cinematic realism, 35mm lens"。
+    结果 3D 动画片里的真人和街景全被出成照片写实，和蛋形机器人放一起整片割裂。
+    项目写 style_lock 后，定妆图 / 设定卡 / 三视图 / 场景板都会把它放在提示词最前面。
+    不写这个字段的项目完全不受影响。
+    """
+    if not paths:
+        return ""
+    try:
+        root = paths.get("root") or paths.get("proj") or ""
+        pj = load_json(os.path.join(root, "project.json"), {})
+        return (pj.get("style_lock") or "").strip()
+    except Exception:
+        return ""
+
+
+def _style_is_animated(style):
+    """style_lock 是「动画/卡通」路线，还是「写实 CG」路线。
+
+    只影响两处：
+      · 机器人角色的材质措辞（卡通要平滑，写实要反射与磨损）；
+      · 场景板要不要保留 "Cinematic realism"、要不要追「动画环境」那句。
+    写实 style_lock 里常带 "nothing cartoonish" 这种词，所以先认 photorealistic 再判。
+    """
+    s = (style or "").lower()
+    if "photorealistic" in s or "photoreal " in s:
+        return False
+    for w in ("animated", "cartoon", "stylised", "stylized", "pixar", "cel-shad"):
+        if w in s:
+            return True
+    return False
+
+
+def _species_clause(desc, who="East Asian Chinese person", paths=None):
     """按物种返回提示词片段：动物角色不能出现"人脸/黑发/东亚人"这些词。"""
     if _is_animal_character(desc):
         return ("an anthropomorphic animal character with a full furry animal head, "
@@ -3107,6 +3482,28 @@ def _species_clause(desc, who="East Asian Chinese person"):
                 "This character is a human being, NOT an animal and NOT an anthropomorphic "
                 "animal character: no fur, no muzzle, no animal ears, no tail, no paws. "
                 "This is a real person living among anthropomorphic animal neighbours.")
+    if _is_robot_character(desc):
+        # 🔴 机器人（2026-11-19 实测「小豆豆卖电脑」ep01）：
+        #    纯正向描述，一个 face / skin / hair / fur / person 都不提——
+        #    提了就等于把「人/兽」的概念重新拽进画面，蛋形机器人立刻长出一张人脸。
+        #    另一条实测结论：如果项目是写实 CG（style_lock 说 photorealistic），
+        #    这里就写「电影级 CG 机器人」——陶瓷反射、金属关节、表面磨损，
+        #    否则会跟写实背景割裂成贴图。
+        _ps = project_style(paths) if paths else ""  # paths=None 时按动画风处理，兼容旧调用
+        if _ps and _style_is_animated(_ps):
+            return ("a fully mechanical robot character in a stylised 3D animation look — "
+                    "big rounded cartoon proportions, simplified rounded machine forms, a smooth "
+                    "matte ceramic shell with clean panel seams and thin glowing accent lines, "
+                    "articulated mechanical joints, segmented mechanical fingers, and a machine "
+                    "head shaped exactly as described. Smooth shaded CG surfaces. "
+                    "This character is an artificial machine.")
+        return ("a fully mechanical robot character rendered in photorealistic cinematic CG — "
+                "a machine built as a real physical object: a smooth matte ceramic shell with "
+                "subtle surface wear, fine dust in the panel seams and soft specular reflections, "
+                "brushed steel joint pins, rubber gaskets at the articulation points, thin recessed "
+                "light strips along the seams, and a machine head shaped exactly as described. "
+                "Physically based materials, ray-traced reflections, realistic contact shadows. "
+                "This character is an artificial machine.")
     return who + ". East Asian facial features, black hair, dark eyes, natural East Asian skin tones."
 
 
@@ -3118,8 +3515,10 @@ def make_turnaround(cfg, paths, name):
     if not os.path.exists(src):
         die("找不到 %s 的 face_ref.jpg" % name)
     meta = load_json(os.path.join(cdir, "meta.json"), {})
-    species = _species_clause(meta.get("desc") or "")
-    prompt = ("Character turnaround sheet of %s: the same character shown in "
+    species = _species_clause(meta.get("desc") or "", paths=paths)
+    _ps = project_style(paths)
+    prompt = (((_ps + " ") if _ps else "") +
+              "Character turnaround sheet of %s: the same character shown in "
               "three full-body views side by side — front view, side view, back view. "
               "%s "
               "Identical face, fur or hairstyle, body proportions and outfit "
@@ -3327,13 +3726,31 @@ def make_char_card(cfg, paths, name, face_ref, desc="", outfit="", style="sheets
     否则两张图是两张脸，卡上的人会对不上锚点。传了 channel 就强制走它。
     """
     base = CHAR_CARD_STYLES.get(style) or CHAR_CARD_STYLES["sheets"]
+    # 🔴 项目画风锁（参数名 style 已被版式占用，这里叫 proj_style）
+    proj_style = project_style(paths)
+    if proj_style:
+        base = base.replace("Clean semi-realistic rendering",
+                            "Clean rendering in exactly the art style stated at the front")
     # 🔴 动物角色不能写 "East Asian Chinese person"（见 _species_clause 的说明）
     if _is_animal_character(desc):
         base = base.replace("same hairstyle", "same fur pattern and horn shape")
         who = _species_clause(desc)
+    elif _is_robot_character(desc):
+        # 「same hairstyle」对机器人无意义，换成同一套外壳与分模线；
+        # 「head-and-shoulders portrait / 表情特写」对机器也无意义（没有脸），
+        # 换成整机正面 + 屏幕眼睛形状变化，否则设定卡会冒出人脸格子。
+        base = base.replace("same hairstyle", "same head shell, panel layout and body colour")
+        base = base.replace("one large head-and-shoulders portrait, facing the viewer",
+                            "one large front view of the whole machine body")
+        base = base.replace("four square expression close-ups — neutral, looking down, angry, faint smile",
+                            "four square close-ups of the display screen, each showing a different "
+                            "shape of the two glowing eyes")
+        base = base.replace("face close-up, hand, sleeve cuff, and one prop",
+                            "display screen, mechanical hand, leg and suction foot, and one panel seam")
+        who = _species_clause(desc, paths=paths)
     else:
         who = "East Asian Chinese person"
-    bits = [base, who]
+    bits = [base, who] if not proj_style else [proj_style, base, who]
     if desc.strip():
         bits.append("Character details: " + desc.strip() + ".")
     if outfit.strip():
@@ -3390,22 +3807,51 @@ def do_char_gen(cfg, paths, name, desc, with_turnaround=False, outfit="",
 
     # 定妆图的服装必须和全片 outfit_en 一致，否则首帧会照着参考图穿错衣服。
     wear = ("Wearing exactly this outfit: %s. " % outfit.strip()) if (outfit or "").strip() else ""
-    species = _species_clause(desc)
+    species = _species_clause(desc, paths=paths)
+    # 🔴 画风锁：有 style_lock 就把「照片写实」换成中性打光说法，
+    #    否则 3D 动画片的定妆图会被硬拉成证件照（见 project_style 的说明）。
+    style = project_style(paths)
+    head = (style + " ") if style else ""
+    look = "cinematic lighting" if style else "photorealistic cinematic look"
+    # 🔴 3D 动画项目里，"natural skin texture / sharp facial features" 会把真人角色
+    #    出成证件照，跟同片里的 3D 机器人放一起就割裂。有画风锁时换成风格化措辞。
+    skin = ("smooth stylised skin shading, simplified stylised facial features"
+            if style else "natural skin texture, sharp facial features")
     if _is_animal_character(desc):
-        prompt = ("Character reference portrait of %s: %s. "
-                  "%s"
-                  "Front-facing half-body, neutral standing pose, clean neutral studio background, "
-                  "soft even lighting, photorealistic cinematic look, detailed fur texture, "
-                  "sharp animal features. Single character only, plain backdrop, "
-                  "no text, no watermark." % (species, desc, wear))
+        prompt = ((head + "Character reference portrait of %s: %s. "
+                   "%s"
+                   "Front-facing half-body, neutral standing pose, clean neutral studio background, "
+                   "soft even lighting, " + look + ", detailed fur texture, "
+                   "sharp animal features. Single character only, plain backdrop, "
+                   "no text, no watermark.") % (species, desc, wear))
+    elif _is_robot_character(desc):
+        # 🔴 机器人角色（2026-11-19 实测）：绝不能走下面的真人分支——
+        #    "portrait of an East Asian Chinese person" + "facial features / skin texture"
+        #    会把蛋形小机器人画成一张人脸。
+        #    🔴 也别无条件写 "cartoon proportions / product render"：
+        #    卡通项目要平滑圆润，写实 CG 项目要陶瓷反射与磨损，写反了就跟背景割裂。
+        if style and _style_is_animated(style):
+            _robot_look = ("stylised cartoon proportions, big rounded shapes, smooth matte "
+                           "shaded CG surfaces, animation studio look")
+        else:
+            _robot_look = ("photorealistic CG materials, soft specular reflections, subtle "
+                           "surface wear and dust, realistic contact shadows")
+        prompt = ((head + "Character reference render of a robot character: %s: %s. "
+                   "%s"
+                   "Front-facing full body from head to toe, neutral standing pose, "
+                   "clean neutral studio background, soft even lighting, "
+                   + _robot_look + ", crisp mechanical detail, "
+                   "sharp focus on the shell contour and the panel seams. "
+                   "Single character only, plain backdrop, no text, no watermark.")
+                  % (species, desc, wear))
     else:
-        prompt = ("Character reference portrait of an East Asian Chinese person: %s. "
-                  "%s"
-                  "East Asian facial features, black hair, dark eyes, natural East Asian skin tones. "
-                  "Front-facing half-body, neutral standing pose, clean neutral studio background, "
-                  "soft even lighting, photorealistic cinematic look, natural skin texture, "
-                  "sharp facial features. Single person only, plain backdrop, "
-                  "no text, no watermark." % (desc, wear))
+        prompt = ((head + "Character reference portrait of an East Asian Chinese person: %s. "
+                   "%s"
+                   "East Asian facial features, black hair, dark eyes, natural East Asian skin tones. "
+                   "Front-facing half-body, neutral standing pose, clean neutral studio background, "
+                   "soft even lighting, " + look + ", " + skin + ". "
+                   "Single person only, plain backdrop, "
+                   "no text, no watermark.") % (desc, wear))
     info("生成角色形象 %s（通道 %s）..." % (name, ch))
     raw, _ = agnes_image_generate(cfg, prompt, project_paths=paths, force_channel=ch)
     save_image_bytes(raw, os.path.join(cdir, "source.jpg"), exe)
@@ -3811,17 +4257,35 @@ def do_scenes(cfg, paths, force=False):
                 set_clause = ("Set dressing must be plain, believable and specific to this location as described; "
                               "do not invent props, food or signage that the description does not imply. ")
             render = ANIMAL_SCENE_ANCHOR if is_animal_project(cfg, paths) else ""
-            prompt = (
-                "Empty location plate, no people at all. %s"
-                "%s"
-                "%s"
-                "Camera: %s. Time: %s, %s. Lighting: %s. Location: %s. "
-                "Cinematic realism, 35mm lens, natural depth of field, vertical composition. "
-                "ONE single continuous full-frame photograph of ONE room from ONE camera position - "
-                "no collage, no grid, no split panels, no borders, no multiple views stacked together. "
-                "No people, no hands, no readable text or lettering on signs (blank signboards), no watermark."
-                % (anchor, render, set_clause, desc, time_, weather, light, place)
-            )
+            # 🔴 画风锁（2026-11-19）：有 style_lock 时删掉 "Cinematic realism"，
+            #    否则 3D 动画片的场景板会被硬拉成照片写实（见 project_style 说明）。
+            _ps = project_style(paths)
+            _ps_head = (_ps + " ") if _ps else ""
+            realism = "" if (_ps and _style_is_animated(_ps)) else "Cinematic realism, "
+            still = "frame" if (_ps and _style_is_animated(_ps)) else "photograph"
+            # 🔴 这里必须先把 body 拼完再统一 % 格式化：
+            #    Python 的 % 比 + 优先，直接写成 "A" + x + "B" % t 会只格式化 B 那一段。
+            _body = ("Empty location plate, no people at all. %s%s%s"
+                     "Camera: %s. Time: %s, %s. Lighting: %s. Location: %s. "
+                     + realism +
+                     "35mm lens, natural depth of field, vertical composition. "
+                     "ONE single continuous full-frame " + still + " of ONE room from ONE camera "
+                     "position - no collage, no grid, no split panels, no borders, no multiple "
+                     "views stacked together. "
+                     # 🔴 2026-11-19：锚里明确要中文招牌时，别再写 blank signboards——
+                     #    实测会被画成一排空白白色灯箱，比乱码还难看。
+                     + ("Shop signs carry printed Simplified Chinese characters. "
+                        if "Chinese characters" in (anchor or "")
+                        else "No readable text or lettering on signs (blank signboards). ")
+                     + "No people, no hands, no watermark.")
+            prompt = _ps_head + (_body % (anchor, render, set_clause, desc,
+                                          time_, weather, light, place))
+            # 🔴 2026-11-19：空场景没有角色，只靠开头的 style_lock 压不住写实先验——
+            #    实测 agnes 照样把室内出成摄影。这里再补一句专门给「环境」的风格句。
+            if _ps and _style_is_animated(_ps):
+                prompt += (" Rendered as a 3D animated film environment: smooth simplified CG "
+                           "geometry, clean graphic shapes, soft even shading, gentle ambient "
+                           "occlusion, animation studio background art.")
             # 不拿别的机位板当参考：模型会直接抄那张的机位，导致所有机位长得一样。
             refs = []
             if ang != "wide":
@@ -4215,6 +4679,13 @@ def _voice_clause(shot):
        没有「这段配音 / 不配音」的显式声明。
     """
     kind = shot_kind(shot)
+    # 🔴 2026-11-19（「小豆豆卖电脑」S15 实测）：俯拍手部特写也会被判定成 DIALOGUE，
+    #    于是提示词要求「说话角色的嘴唇和下颌做精确口型」——画面里根本没有脸，
+    #    模型只能凭空补一个脑袋进来。no_faces 镜的台词一律走画外音。
+    if shot.get("no_faces"):
+        return (" VOICE CONTRACT: the spoken line is heard as an off-screen voice belonging to "
+                "that character; the frame shows only hands and the work surface, so the mouth "
+                "stays out of frame with no lip movement and no mouthing of words.")
     if kind in VISUAL_KINDS:
         return (" VOICE CONTRACT: this shot is a SILENT VISUAL ONLY — no dialogue, no voice-over, "
                 "nobody speaks, no lip movement, no mouthing words. Only ambient sound and music. "
@@ -4230,6 +4701,28 @@ def _voice_clause(shot):
 
 FACE_LOCK = (" Keep the face, identity, hairstyle and body proportions exactly as in the reference image; "
              "same person, no morphing, no identity drift.")
+
+
+def _face_lock_clause(shot, chars):
+    """锁形句：按这一镜的角色类型选措辞。
+
+    🔴 2026-11-19（「小豆豆卖电脑」ep01 实测）：原来只有一句
+       "Keep the face, identity, hairstyle and body proportions …"，
+       机器人角色没有脸也没有头发，这句等于在要求它「有脸有头发」，
+       配合参考图就容易往人脸方向漂。机械角色改锁外壳与分模线。
+    """
+    cast = shot.get("cast") or ([shot.get("char")] if shot.get("char") else [])
+    descs = []
+    for n in cast:
+        c = (chars or {}).get(n) or {}
+        d = (c.get("desc_en") or c.get("desc") or "").strip()
+        if d:
+            descs.append(d)
+    if descs and all(_is_robot_character(d) for d in descs):
+        return (" Keep the exact shell shape, overall proportions, colour scheme and panel seam "
+                "layout of the machine exactly as in the reference image; the same machine in "
+                "every shot, no morphing, no redesign, no extra parts.")
+    return FACE_LOCK
 
 # ---------------------------------------------------------------- 尾帧 + 角色 + 场景：多图接力
 # link="prev-ref" 用的词。和旧的 link="prev" 有本质区别：
@@ -4308,12 +4801,17 @@ def _paws_only_clause(shot, chars):
        不喂人脸参考图（没有脸要锁）、不追加站位句、只声明爪子不许变成人手。
     """
     cast = [c for c in (shot.get("cast") or []) if c]
-    humans, animals = [], []
+    humans, animals, robots = [], [], []
     for name in cast:
         c = (chars or {}).get(name) or {}
         dsc = (c.get("desc_en") or c.get("desc") or "").strip()
         if dsc and _is_human_character(dsc):
             humans.append(name)
+        elif dsc and _is_robot_character(dsc):
+            # 🔴 机器人不能被当成拟人动物（2026-11-19 实测「小豆豆卖电脑」ep01）：
+            #    原来这里只有 humans / animals 两类，机器人落进 animals 分支，
+            #    于是机器人修电脑的特写被写成 "furry animal paw" —— 招出一只兽爪。
+            robots.append(name)
         else:
             animals.append(name)
     if humans and animals:
@@ -4324,6 +4822,15 @@ def _paws_only_clause(shot, chars):
     elif humans:
         hand_rule = ("Every visible hand is a human hand with human fingers and human skin, "
                      "never paws, never fur.")
+    elif robots and not animals:
+        hand_rule = ("Every visible hand is a mechanical hand built from the same material and "
+                     "colour as that robot's own body, with segmented mechanical fingers and "
+                     "visible joint pins.")
+    elif robots:
+        hand_rule = ("Every visible hand is either a mechanical hand built from that robot's own "
+                     "body material with segmented mechanical fingers, or a furry animal paw with "
+                     "the same fur colour as the rest of that character; the two kinds of hands "
+                     "must not be mixed up.")
     else:
         hand_rule = ("Every visible hand is a furry animal paw with the same fur colour as the "
                      "rest of that character, never human fingers or human skin.")
@@ -4333,12 +4840,23 @@ def _paws_only_clause(shot, chars):
     #    纯正向描述，不写「不要泥土」这类否定词（否定反而会激活概念）。
     ctx = (shot.get("paws_context") or "").strip()
     if not ctx:
-        ctx = ("the frame contains ONLY furry paws, forearms, the immediate work surface "
-               "and the objects named above")
+        # 🔴 2026-11-19：原来无条件写 "ONLY furry paws"，
+        #    真人项目和机器人项目的 no_faces 特写也照样被写成兽爪。
+        #    按本镜 cast 里有没有动物分两种说法。
+        if animals:
+            ctx = ("the frame contains ONLY furry paws, forearms, the immediate work surface "
+                   "and the objects named above")
+        elif robots:
+            ctx = ("the frame contains ONLY mechanical hands, forearms, the immediate work "
+                   "surface and the objects named above")
+        else:
+            ctx = ("the frame contains ONLY hands, forearms, the immediate work surface "
+                   "and the objects named above")
     # 🔴 同上：不再写「no faces / no heads」这类否定句，纯正向说明画框被爪子填满
+    limb = "paws and forearms" if animals else "hands and forearms"
     return (" Extreme close-up on the hands: " + ctx +
-            ". The camera stays tight on the work surface, with the paws and forearms "
-            "cropped at the wrist and the elbow so they fill the whole frame. " + hand_rule)
+            ". The camera stays tight on the work surface, with the " + limb +
+            " cropped at the wrist and the elbow so they fill the whole frame. " + hand_rule)
 
 
 def _position_clause(shot):
@@ -4545,7 +5063,11 @@ def _frame_for_shot(cfg, paths, shot, exe, chars=None, dry=False, chain_in=None,
     # 中性说法，模型会按"东亚老街"的默认先验给出日式町屋。
     # 锚在开头才能压住这个先验（放结尾权重不够，实测照样出日式）。
     anchor_text = scene_anchor(cfg, paths, shot)
-    prompt = anchor_text + " " + prompt
+    # 🔴 画风锁（2026-11-19）：放在所有东西**之前**。
+    #    地域锚是为了压住「东亚默认先验」，画风锁是为了压住「照片写实默认先验」，
+    #    两件事必须都放最前面，否则后面的场景描述会把它们冲掉。
+    _ps = project_style(paths)
+    prompt = ((_ps + " ") if _ps else "") + anchor_text + " " + prompt
     # 空镜生成模式（gen）：没有人物，不需要锁脸、不需要人物白名单，
     # 但可以喂场景板当参考，用来生成「空镜 + 特定道具」的定制画面。
     is_empty_gen = (fmode == "gen")
@@ -4555,7 +5077,7 @@ def _frame_for_shot(cfg, paths, shot, exe, chars=None, dry=False, chain_in=None,
     no_faces = bool(shot.get("no_faces"))
     if not is_empty_gen and not no_faces:
         if "identity drift" not in prompt.lower():
-            prompt += FACE_LOCK
+            prompt += _face_lock_clause(shot, chars)
         # 🔴 旧守卫：提示词里已经写了 anthropomorphic animal / east asian 就别再叠加，
         #    否则「All characters are East Asian Chinese…」会把猫拉回人样长人类五官。
         if "east asian" not in prompt.lower() and "anthropomorphic animal" not in prompt.lower():
@@ -4675,7 +5197,7 @@ def _frame_for_shot(cfg, paths, shot, exe, chars=None, dry=False, chain_in=None,
     #    precise lip-sync with the spoken line」这种句子，模型会自己把"the spoken line"
     #    编成画面上的字幕文字（ep22 S27 实测：首帧顶部渲染出一段英文乱码）。
     #    shot.frame_no_voice=true 时跳过（只影响首帧链，视频链照旧要契约）。
-    if not shot.get("frame_no_voice"):
+    if not shot.get("frame_no_voice") and not shot.get("no_faces"):
         prompt += _voice_clause(shot)
     # 外置画风 / 运镜（项目根目录的 style.md、camera.md），有就拼上
     prompt += _load_style_block(paths)
@@ -4699,7 +5221,9 @@ def _frame_for_shot(cfg, paths, shot, exe, chars=None, dry=False, chain_in=None,
         base = len(ref_bind)
         prop_bits = []
         for i, (pn, _) in enumerate(prop_refs):
-            bit = ("Reference photo %d is a close-up of %s itself — the actual food, correctly "
+            # 🔴 2026-11-19：原来写死 "the actual food"——这是做菜项目遗留，
+            #    机器人修电脑的项目里道具是笔记本/铁盒，写「食物」会带偏。
+            bit = ("Reference photo %d is a close-up of %s itself — the actual object, correctly "
                    "coloured and correctly textured. Reproduce its exact colour and texture in "
                    "this frame." % (base + i + 1, pn))
             lock = _prop_shape_lock(paths, pn)
@@ -4965,6 +5489,37 @@ def _clamp_seconds(v, cap=12):
     return max(4, min(cap, v))
 
 
+def _sec_cap_for_tier(tier):
+    """单个镜头时长上限（秒），按模型家族。2026-12-10：
+    之前所有非 Ark 通道一律压到 12s，导致 magi2（原生 30s）、
+    wan3（2-30s）、sd2.5（4-30s）根本跑不了长镜头。这里按家族放开。
+      - magi2 / seedance25 / happywan : 30
+      - seedance20                   : 15
+      - muse                         : 12
+      - agnes / ark(未知)             : 12（Ark 由原逻辑单独给 30）
+    """
+    try:
+        import model_prompts
+        fam = model_prompts.model_family(tier)
+    except Exception:
+        fam = "agnes"
+    return {"magi2": 30, "seedance25": 30, "happywan": 30,
+            "seedance20": 15, "muse": 12}.get(fam, 12)
+
+
+def _default_sec_cap(cfg):
+    """当前默认通道的时长上限。优先看第 0 档（newapi 特惠档），
+    否则沿用老的 _cfg_is_ark 判断（Ark 30 / Agnes 12）。"""
+    tiers = video_tier_list(cfg)
+    if tiers:
+        t = tiers[0]
+        if _tier_is_newapi(t):
+            return _sec_cap_for_tier(t)
+        if _tier_is_ark(t):
+            return 30
+    return 30 if _cfg_is_ark(cfg) else 12
+
+
 def _cfg_is_ark(cfg):
     """本项目的默认视频通道是不是 Ark（火山方舟 Seedance）。
     用于决定单镜时长上限：Ark 30 秒、Agnes 12 秒。
@@ -5053,19 +5608,28 @@ def _submit_one(cfg, task, force_tier=None, force_max_attempts=None):
         tiers = video_tier_list(cfg)
         tn = tiers[force_tier]["name"] if 0 <= force_tier < len(tiers) else "?"
         is_ark = _tier_is_ark(tiers[force_tier]) if 0 <= force_tier < len(tiers) else False
+        is_newapi = _tier_is_newapi(tiers[force_tier]) if 0 <= force_tier < len(tiers) else False
         # 🔴 Seedance 2.5 单次最长 30s；_clamp_seconds 目前把 12s 之上也压下来了，
         # 走 Ark 时允许到 30s。
         sec = task["seconds"]
         if is_ark:
             sec = max(4, min(30, int(sec)))
-        tag = "Ark" if is_ark else "Agnes"
+        tag = "Ark" if is_ark else ("newapi" if is_newapi else "Agnes")
         info("%s 提交 %s（%ss, %s, %s）→ %s ..."
              % (sid, tag, sec, a.get("aspect_ratio", "9:16"), _vsz_label(a), tn))
     else:
         tag = "Ark" if _cfg_is_ark(cfg) else "Agnes"
         info("%s 提交 %s（%ss, %s, %s）..."
              % (sid, tag, task["seconds"], a.get("aspect_ratio", "9:16"), _vsz_label(a)))
-    d = agnes_video_submit(cfg, task["prompt"], task["seconds"],
+    # 🔴 时长按「实际提交档」再夹一次（2026-12-10）：task["seconds"] 在组任务时
+    #    按第 0 档 cap 过，但如果 force_tier 指向 magi2（30s）而第 0 档是别的
+    #    短档，这里要按目标档放开，否则 30s 长镜头被 12s 截断。
+    submit_seconds = task["seconds"]
+    if force_tier is not None:
+        _ft = _tier_at(cfg, force_tier)
+        if _ft and _tier_is_newapi(_ft):
+            submit_seconds = _clamp_seconds(submit_seconds, _sec_cap_for_tier(_ft))
+    d = agnes_video_submit(cfg, task["prompt"], submit_seconds,
                            a.get("aspect_ratio", "9:16"),
                            first_frame=first, last_frame=last, seed=task.get("seed"),
                            force_tier=force_tier, force_max_attempts=force_max_attempts)
@@ -5206,7 +5770,7 @@ def do_videos(cfg, paths, only=None, force=False, wait=False, allow_partial=Fals
             "clip": clip_path,
             "prompt": prompt,
             "seconds": _clamp_seconds(shot.get("duration") or a.get("seconds", 8),
-                                     30 if _cfg_is_ark(cfg) else 12),
+                                     _default_sec_cap(cfg)),
             "seed": shot.get("seed"),
             # 多图接力：提交前用上一镜尾帧 + 角色脸 + 场景板重新出本镜首帧。
             # 只有字符/布尔值，可以安全落进 _pending.json。
@@ -5532,8 +6096,15 @@ def _run_scheduler(cfg, paths, jobs, queue):
             url = d.get("url")
             if not url:
                 die("%s 已完成但没有 url 字段" % job["shot"])
-            size = download_file(url, job["clip"])
-            info("  %s 完成 -> clips/%s.mp4 (%.1f MB)" % (job["shot"], job["shot"], size / 1e6))
+            job_tier = _tier_at(cfg, job.get("tier"))
+            if _tier_is_newapi(job_tier):
+                # 🔴 new-api 片源必须带 key 才下得下来（无鉴权 404）
+                size = newapi_download(url, job["clip"], job_tier, cfg)
+            else:
+                size = download_file(url, job["clip"])
+            fee_note = ("，扣费 %s" % d.get("fee")) if d.get("fee") is not None else ""
+            info("  %s 完成 -> clips/%s.mp4 (%.1f MB%s)"
+                 % (job["shot"], job["shot"], size / 1e6, fee_note))
             job["status"] = "completed"
             finished.append(job)
             # 释放该档的槽位配额，让这一档能继续投喂新任务
@@ -6216,6 +6787,22 @@ def write_shot_subs(paths, entries, max_chars=14, size=38, margin_v=150):
     count = 0
     for e in entries:
         subs = e["shot"].get("subs") or []
+        # 🔴 2026-11-19：镜头表的 subs 一直是**纯字符串列表**（`[l for _, l in lines]`），
+        #    这里却按 dict 解析 → 任何项目只要带 --subs 就
+        #    AttributeError: 'str' object has no attribute 'get'。
+        #    字符串列表按句数均分本镜时长（一镜两句就是前后各半）。
+        if subs and isinstance(subs[0], str):
+            # 一镜多句：按**字数占比**分配时长，比均分贴近真实语速
+            # （中文 TTS 约 4.3 字/秒，长句就是该占得久）
+            _dur = float(e.get("duration") or 2.0)
+            _lens = [max(1, len(str(t).strip())) for t in subs]
+            _tot = float(sum(_lens)) or 1.0
+            _out, _cur = [], 0.0
+            for _t, _l in zip(subs, _lens):
+                _d = _dur * _l / _tot
+                _out.append({"text": _t, "t": _cur, "d": _d})
+                _cur += _d
+            subs = _out
         for s in subs:
             text = (s.get("text") or "").strip()
             if not text:
@@ -6767,6 +7354,15 @@ def do_assemble(cfg, paths, use_subs=False, use_voice=False, transition=None, ti
         d = max(0.1, min(d, 0.4 * min(entries[i - 1]["duration"], e["duration"])))
         trans.append(d)
         kinds.append(k)
+
+    # 🔴 2026-11-19（「小豆豆卖电脑」实测）：叠化转场会吃掉每段约 0.1s，
+    #    但 entries 的 start 一直是「不含重叠」的累积值 ——
+    #    22 镜累计偏 2.1 秒，于是字幕越到后面越早于画面（S05 的台词已经压在 S04 的画面上）。
+    #    算出实际重叠后按真实时间轴重排，字幕 / 音效 / 叠加轨都用这个 start。
+    _t = 0.0
+    for _i, _e in enumerate(entries):
+        _e["start"] = _t
+        _t += _e["duration"] - (trans[_i] if _i < len(trans) else 0.0)
 
     if any(t > 0.05 for t in trans[1:]) and len(work) > 1:
         all_audio = all(has_audio)

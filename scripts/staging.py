@@ -159,6 +159,11 @@ def verify(shots, keys=LOCK_KEYS):
     problems = []
     by_scene = {}
     for s in shots:
+        # 🔴 2026-11-19：极近景（no_faces / 俯拍插入镜）本来就没有人物站位可言，
+        #    它们用一套「只锁工作台」的短句。拿人物 PLACE 句去要求它们，
+        #    只会逼着提示词写「谁站在哪一侧」——而画面里根本不该有身体。
+        if s.get("no_faces") or s.get("no_plate"):
+            continue
         prompt = (s.get("frame") or {}).get("prompt") or ""
         locks = _locks(prompt)
         for k in keys:

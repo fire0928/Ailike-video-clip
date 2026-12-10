@@ -24,7 +24,7 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIST = os.path.join(ROOT, "dist")
-REPO = "ssh://git@ssh.github.com:443/fire0928/agnes-clip-skill.git"
+REPO = "ssh://git@ssh.github.com:443/fire0928/Ailike-video-clip.git"
 SSH_OPTS = "-o StrictHostKeyChecking=yes -o ConnectTimeout=25 -p 443"
 PKG_NAME = "agnes-clip"
 
@@ -342,7 +342,7 @@ def main():
     rev = out.strip()
     print("\n" + "=" * 56)
     print("  发布完成")
-    print("  仓库   https://github.com/fire0928/agnes-clip-skill")
+    print("  仓库   https://github.com/fire0928/Ailike-video-clip")
     print("  提交   %s" % rev[:7])
     print("  版本   %s" % ver)
     print("  分发包 dist/agnes-clip-%s.zip" % ver)
