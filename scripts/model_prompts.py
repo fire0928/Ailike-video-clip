@@ -242,9 +242,10 @@ _LENGTH_DIRECTIVE = {
         "Finish on a stable composition that continues into the next take."
     ),
     ("happywan", "epic"): (
-        "A long take assembled from several physical motion phases. Give each phase its own verb and "
-        "follow-through, keep one dominant subject throughout, and place the pacing words at the end "
-        "of the description. Hold the final frame steady for a clean continuation."
+        "One complete continuous long take assembled from several physical motion phases — this is the "
+        "full shot, not a segment. Give each phase its own verb and follow-through, keep one dominant "
+        "subject throughout, and place the pacing words at the end of the description. Let the action "
+        "reach a natural, settled ending on its own; do not hold a frame open for a cut."
     ),
     ("muse", "short"): "A simple, readable single action with one steady camera move.",
     ("muse", "medium"): "One subject performing one clear action, with a steady camera and simple setting.",

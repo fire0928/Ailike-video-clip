@@ -5490,21 +5490,34 @@ def _clamp_seconds(v, cap=12):
 
 
 def _sec_cap_for_tier(tier):
-    """单个镜头时长上限（秒），按模型家族。2026-12-10：
-    之前所有非 Ark 通道一律压到 12s，导致 magi2（原生 30s）、
-    wan3（2-30s）、sd2.5（4-30s）根本跑不了长镜头。这里按家族放开。
-      - magi2 / seedance25 / happywan : 30
-      - seedance20                   : 15
-      - muse                         : 12
-      - agnes / ark(未知)             : 12（Ark 由原逻辑单独给 30）
+    """单个镜头时长上限（秒）。🔴 2026-12-10 用 duration=99 实测接口边界校正，
+    不要再按家族拍脑袋——同一家族里差异很大：
+      - happywan_k1     : 45  （接口原文 duration must be between 4 and 45）
+      - muse-video      : 60  （4-60）
+      - magi-2_k1       : 30  （5-30）
+      - seedance-2.5_*  : 30  （4-30）
+      - sd-2.0-v2       : 15  （4-15）
+      - sd-fast_v1      : 15  （5-15）
+    精确匹配模型名优先；匹配不到再退回家族默认。
+    agnes / ark 由原逻辑单独给（Ark 30 / Agnes 12）。
     """
+    model = str(tier.get("model") or "").strip().lower()
+    # 精确模型名 -> 实测上限（含子串匹配，覆盖 seedance-2.5_k1/v1/flash 等变体）
+    exact = [
+        ("magi-2", 30), ("happywan", 45), ("muse-video", 60),
+        ("seedance-2.5", 30), ("sd-2.0", 15), ("sd-fast", 15),
+        ("seedance-2.0", 15),
+    ]
+    for key, cap in exact:
+        if key in model:
+            return cap
     try:
         import model_prompts
         fam = model_prompts.model_family(tier)
     except Exception:
         fam = "agnes"
-    return {"magi2": 30, "seedance25": 30, "happywan": 30,
-            "seedance20": 15, "muse": 12}.get(fam, 12)
+    return {"magi2": 30, "seedance25": 30, "happywan": 45,
+            "seedance20": 15, "muse": 60}.get(fam, 12)
 
 
 def _default_sec_cap(cfg):
