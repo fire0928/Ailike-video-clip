@@ -123,13 +123,15 @@ _CAMERA = {
         ],
     },
     "magi2": {
-        "cap": 2,  # MAGI-2 有 50ms 级切镜能力，可以承接分镜里的硬切
+        # 2026-12-11 按 magi2 真实优势调优：官方实测 16 个切点全中、误差≤0.1s，
+        # 它吃的是「按时间码分镜、每块可换机位」的硬切脚本，不是 Agnes 那套单一运镜。
+        "cap": 3,
         "library": [
-            "a low-angle shot that rises with the subject",
-            "a hard cut to a medium close-up at the marked beat",
-            "the camera drifts backward through the doorway, opening up the room",
-            "a slow arc around the subject that settles into a frontal medium shot",
-            "an over-the-shoulder angle that holds through the line of dialogue",
+            "a clean hard cut to a medium close-up at the marked beat",
+            "a hard cut to a low-angle shot that holds through the reaction",
+            "a hard cut to a wide setup that opens the space",
+            "a hard cut to an over-the-shoulder angle through the dialogue",
+            "a hard cut to a tight detail of the hands or the prop",
         ],
     },
     "muse": {
@@ -217,17 +219,21 @@ _LENGTH_DIRECTIVE = {
         "a line of dialogue — placed exactly where the action happens."
     ),
     ("magi2", "long"): (
-        "Write this as a timed shot script. Mark distinct time blocks across the duration; in each block "
-        "specify the camera position, the action, and the sound that plays on that beat. "
-        "Use clean hard cuts only at the marked block boundaries, and hold the final block long enough "
-        "to cut away cleanly. End on a stable frame that continues naturally into the next take."
+        "Write this as a timed multi-shot script and USE the whole duration with clean hard cuts at the "
+        "marked beats — this model hits precise cut points, so changing framing between beats is "
+        "expected and welcome. For each time block name the camera setup, the physical action, and the "
+        "sound that lands on that exact beat; put dialogue and its lip movement on the same beat as the "
+        "visible action that causes it. Let each reaction complete before the next beat. Hold the final "
+        "block long enough to cut away cleanly, on a stable frame that continues into the next take."
     ),
     ("magi2", "epic"): (
-        "A 30-second-class long take with a precise multi-beat timeline. Divide the duration into three to "
-        "four timed blocks; for each block name the camera setup, the physical action, and the sound cue "
-        "on the same timestamp. Let the performance breathe inside each block — a reaction completes "
-        "before the next action starts — and finish on a stable hold. If the story needs more than one "
-        "30-second block, end this take on a frame that continues into the next."
+        "A full 30-second multi-shot sequence built from a precise multi-beat timeline. Divide the "
+        "duration into three to five timed blocks and make clean hard cuts between them — this model "
+        "places cuts within 0.1s, so treat each block as its own shot with its own framing. For each "
+        "block, bind the camera setup, the physical action, and the sound cue (a voice line, a footstep, "
+        "a bowl on wood) to the SAME timestamp; the dialogue and lips move exactly when the action "
+        "happens. Let the performance breathe: a reaction finishes before the next beat starts. Finish "
+        "on a stable hold that continues naturally into the following take."
     ),
     ("happywan", "short"): (
         "A brief single-action shot: subject, one physical motion chain, one steady camera move."
@@ -260,11 +266,70 @@ _LENGTH_DIRECTIVE = {
 
 # --------------------------------------------------------------------------- 对外主函数
 
-def build_video_directive(tier, seconds, shot=None, max_chars=900):
+def neutralize_subject_count(text, headcount):
+    """多人镜把方言里的「单人」措辞换成中性复数。
+
+    🔴 2026-12-13（跨平台检查）：happywan / muse 的方言模板写死了
+    "One subject holds the frame" / "one dominant subject" 这类词。
+    当镜头本身写的是「Headcount exactly 3」时，方言在**门禁之后**才拼进
+    提示词，于是最终提交给模型的文本同时说了「3 个角色」和「只有 1 个主体」
+    ——模型会压成 1 个角色，ep24 的「角色数量忽增忽减」就会原样重演。
+
+    只改「主体数量」的措辞，不动画风 / 场景 / 台词 / 运镜，
+    也不动 Camera 段的 "single dominant move"（那说的是运镜，不是角色数）。
+    headcount 为 None 或 <=1 时原样返回——单人镜说 "one subject" 是对的。
+    """
+    if headcount is None:
+        return text
+    try:
+        n = int(headcount)
+    except (TypeError, ValueError):
+        return text
+    if n <= 1:
+        return text
+    replacements = (
+        ("One subject holds the frame", "The subjects hold the frame"),
+        ("keep one dominant subject throughout", "keep the established subjects throughout"),
+        ("One subject with a concrete physical action",
+         "The subjects with their concrete physical actions"),
+        ("One subject performing one clear action", "The subjects performing clear actions"),
+        ("One subject", "The subjects"),
+        ("single-action shot: subject", "focused shot: the subjects"),
+        ("single-action shot", "focused action shot"),
+    )
+    for old, new in replacements:
+        text = text.replace(old, new)
+    return text
+
+
+def directive_subject_conflict(directive, headcount):
+    """门禁用：多人镜的方言里若还留着「单人主体」措辞，返回命中的词；否则 None。
+
+    这是**运行时门禁**——方言拼接后立刻检查，堵住「门禁只查原文、
+    方言在之后注入」这个盲区。任何 newapi 家族都覆盖。
+    """
+    if headcount is None:
+        return None
+    try:
+        if int(headcount) <= 1:
+            return None
+    except (TypeError, ValueError):
+        return None
+    pattern = re.compile(
+        r"\bOne subject\b|\bone dominant subject\b|\bsingle subject\b|"
+        r"\bsingle-action shot\b|\bsubject holds the frame\b", re.I)
+    m = pattern.search(directive or "")
+    return m.group(0) if m else None
+
+
+def build_video_directive(tier, seconds, shot=None, max_chars=900, headcount=None):
     """按模型家族 + 时长生成视频提示词「导演指令」段。
 
     只对 newapi 通道（magi2 / happywan / seedance / muse）返回非空；
     Agnes / Ark 返回空串，绝不改动现有产线。
+
+    headcount : 本镜露脸角色数（>1 时把方言里的「单人主体」措辞中性化）。
+                🔴 2026-12-13 加：不传 => 老行为完全不变（老项目零影响）。
 
     返回英文字符串（可直接拼到 prompt 末尾）；无需时返回 ""。
     """
@@ -276,8 +341,13 @@ def build_video_directive(tier, seconds, shot=None, max_chars=900):
     cap = _CAMERA.get(fam, _CAMERA["muse"])["cap"]
 
     parts = []
-    # 1) 运镜：明确「一个主运镜」，按家族 cap 控制数量
-    if cap == 1:
+    # 1) 运镜/分镜：magi2 独门是 50ms 级精确切镜 + 音画同生，方言要把「多切点硬切」写足，
+    #    不能照抄 Agnes 的「一个主运镜镜头不切」（2026-12-11 用户要求按 magi2 特点调优）。
+    if fam == "magi2":
+        parts.append("Camera: " + cam + ". Make clean hard cuts between the timed beats — this is a "
+                     "multi-shot sequence, not one locked-off take; change the framing at each marked "
+                     "cut point.")
+    elif cap == 1:
         parts.append("Camera: " + cam + ". Keep this as the single dominant move.")
     else:
         parts.append("Camera: " + cam + ". You may cut to a second setup at the marked beat.")
@@ -292,6 +362,9 @@ def build_video_directive(tier, seconds, shot=None, max_chars=900):
         parts.append("Performance: " + perf)
 
     out = " ".join(parts).strip()
+    # 🔴 多人镜：把方言里的「单人主体」措辞中性化，避免和人数白名单对冲。
+    #    只动主体数量措辞，不改画风 / 场景 / 运镜 / 台词。
+    out = neutralize_subject_count(out, headcount)
     if len(out) > max_chars:
         out = out[:max_chars].rsplit(" ", 1)[0]
     return out

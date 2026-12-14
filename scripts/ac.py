@@ -39,6 +39,7 @@ import argparse
 import base64
 import io
 import json
+import difflib
 import math
 import hashlib
 import hmac
@@ -743,6 +744,10 @@ def normalize_loudness(path, exe, target=-16.0, ceiling=-1.5):
 
 def save_image_bytes(raw, dst, exe=None):
     """Agnes 生图返回 PNG；目标名 .jpg 时用 ffmpeg 转码。"""
+    # 🔴 2026-12-10：新项目首次出图时 frames/ 目录还不存在，PNG 转 JPG 分支
+    # 直接往 dst+".png" 写会抛 FileNotFoundError，报错还误指向临时文件。
+    # 建目录必须在两个分支之前，不能只放在 else 里。
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
     is_png = raw[:8] == b"\x89PNG\r\n\x1a\n"
     if is_png and dst.lower().endswith((".jpg", ".jpeg")) and exe:
         tmp = dst + ".png"
@@ -872,9 +877,24 @@ def video_tier_list(cfg):
         for k in ("ratio", "resolution", "generate_audio", "watermark",
                   "concurrency", "api_version",
                   # newapi 通道档级字段（2026-12-10）：图床令牌 / 首尾帧开关 / 分组
-                  "access_token", "first_image", "group", "provider_options"):
+                  # 🔴 first_frame_ratio（2026-12-11）：magi2 传首帧时也要带 ratio，否则出横屏
+                  # 🔴 first_frame_refs（2026-12-13）：首帧 + 角色参考图并存，锁脸更稳
+                  "access_token", "first_image", "group", "provider_options",
+                  "first_frame_ratio", "first_frame_refs"):
             if t.get(k) not in (None, ""):
                 d[k] = t[k]
+        # 🔴🔴 2026-12-13：白名单是「每加一个开关就要改一次代码」的设计缺陷。
+        #    ep24 已经踩了两次同一个坑（first_frame_ratio 加完，
+        #    first_frame_refs 又漏掉 → 开关写了不生效，还报 HTTP 400）。
+        #    修法：档位里所有以 first_frame_ / _ratio / _refs / _lock 结尾的自定义开关
+        #    全部原样透传。以后加新开关不用再动 skill 代码。
+        for k, v in t.items():
+            if k in d:
+                continue
+            if (k.startswith("first_frame_") or k.endswith("_ratio")
+                    or k.endswith("_refs") or k.endswith("_lock")
+                    or k.endswith("_switch")) and v not in (None, ""):
+                d[k] = v
         out.append(d)
     return out
 
@@ -1437,7 +1457,8 @@ def _video_payload(cfg, model, prompt, seconds, aspect_ratio,
 
 def _submit_on_tier(cfg, tier, prompt, seconds, aspect_ratio,
                     first_frame=None, last_frame=None, images=None,
-                    audios=None, seed=None, quick=False, max_attempts=None):
+                    audios=None, seed=None, quick=False, max_attempts=None,
+                    headcount=None):
     """在指定档位上提交一次。quick=True 时少试几轮（用于试探下一档）。
     max_attempts 显式指定时覆盖配置里的 submit_attempts（免费档省着用）。
 
@@ -1453,7 +1474,8 @@ def _submit_on_tier(cfg, tier, prompt, seconds, aspect_ratio,
     if _tier_is_newapi(tier):
         return _newapi_submit(cfg, tier, prompt, seconds, aspect_ratio,
                               first_frame, last_frame, images, audios, seed,
-                              quick=quick, max_attempts=max_attempts)
+                              quick=quick, max_attempts=max_attempts,
+                              headcount=headcount)
     a = cfg["agnes"]
     payload = _video_payload(cfg, _tier_model(cfg, tier), prompt, seconds, aspect_ratio,
                              first_frame, last_frame, images, audios, seed)
@@ -1525,8 +1547,11 @@ def _submit_on_tier(cfg, tier, prompt, seconds, aspect_ratio,
 #                https://86bdknokqu.apifox.cn/514901345e0（首尾帧）
 #      - 首尾帧字段是 `first_image` / `last_image`（不是 first_frame/image！）；
 #        参考图字段是 `referenceImages`（数组，最多 9-30 张）。
-#      - 🔴 首尾帧与 ratio 互斥：官方文档说传了首尾帧就不能传 ratio。
-#        实测 magi-2_k1 带 ratio 也能过，但为稳妥按文档走：有首帧时不发 ratio。
+#      - 🔴 首尾帧与 ratio：官方文档说传了首尾帧就不能传 ratio，默认按文档走（不发）。
+#        但 2026-12-11 实测：magi-2_k1 带首帧 + ratio=9:16 **真出 1080x1920 竖屏**；
+#        不发 ratio 时 magi2 默认出 1920x1080 横屏（哪怕首帧是竖屏）。
+#        → 需要竖屏锁脸的档在 tier 里加 `first_frame_ratio: true`，传首帧也带 ratio。
+#          ep24《一百碗》踩过这个坑：13 段按横屏出全废，重出前务必检查此开关。
 #      - 🔴 所有素材必须是公网 http(s) URL，base64 data URI 会被拒
 #        （first_image must be a valid HTTP or HTTPS URL）。
 #        所以需要图床：配置了 access_token 走平台自带临时图床，否则走 frame_upload 命令。
@@ -1667,11 +1692,41 @@ def _newapi_payload(tier, prompt, seconds, aspect_ratio,
     model = str(payload["model"]).lower()
     support_first = bool(tier.get("first_image")) or ("magi" in model) or ("minimax" in model) or ("h3" in model)
     if support_first and (first or last):
-        # 官方：传首尾帧则不能传 ratio → 这里不发 ratio
+        # 官方文档说传首尾帧不能传 ratio，默认按文档走（不发）。
+        # 🔴 2026-12-11 实测校正：magi-2_k1 带首帧 + ratio=9:16 能吃，且**真出 1080x1920 竖屏**；
+        #    不发 ratio 时 magi2 默认出 1920x1080 横屏（首帧是竖屏也没用）。
+        #    所以给需要竖屏锁脸的档一个开关 `first_frame_ratio: true`：
+        #    打开后传首帧也带 ratio，其余档保持老行为零风险。
+        if tier.get("first_frame_ratio"):
+            payload["ratio"] = ratio
         if first:
             payload["first_image"] = first
         if last:
             payload["last_image"] = last
+        # 🔴🔴 2026-12-13 实测（magi-2_k1）：
+        #    **首帧/尾帧与参考媒体不能同时传入，通道直接 HTTP 400**
+        #    原文：「首帧/尾帧与参考媒体不能同时传入，请二选一」
+        #    （code=video_parameter_invalid）
+        #    所以「首帧 + 角色参考图」这条路在 magi2 上根本走不通，
+        #    不是开关没生效的问题。magi2 锁脸只有两个选项，二选一：
+        #      a) first_image 模式（默认）：首帧锁脸，角色特征靠提示词文字反复声明；
+        #      b) referenceImages 模式：角色 face_ref 锁脸，首帧不进通道。
+        #    两种模式实测都能提交成功（A 组/C 组）。
+        #    开关 `first_frame_refs: true` = 走 b 模式（放弃首帧，换角色参考图）。
+        if refs and tier.get("first_frame_refs"):
+            # b 模式：丢掉首帧/尾帧，只用参考图
+            payload.pop("first_image", None)
+            payload.pop("last_image", None)
+            payload["referenceImages"] = refs[:10]
+            payload["ratio"] = ratio
+        elif refs:
+            # a 模式：保留首帧，参考图用不了（通道会 400），明确警告一次
+            if not tier.get("_refs_warned"):
+                tier["_refs_warned"] = True
+                warn("%s 档同时收到首帧和角色参考图，但 magi2 不允许两者并存"
+                     "（首帧/尾帧与参考媒体不能同时传入）——本次只传首帧。"
+                     "想让参考图生效请开 first_frame_refs: true"
+                     % (tier.get("name") or tier.get("model")))
     else:
         payload["ratio"] = ratio
         # 参考图走 referenceImages（所有模型都收）
@@ -1686,7 +1741,8 @@ def _newapi_payload(tier, prompt, seconds, aspect_ratio,
 
 def _newapi_submit(cfg, tier, prompt, seconds, aspect_ratio,
                    first_frame=None, last_frame=None, images=None,
-                   audios=None, seed=None, quick=False, max_attempts=None):
+                   audios=None, seed=None, quick=False, max_attempts=None,
+                   headcount=None):
     """new-api 中转提交通道。返回 {"id"/"video_id": task_id}，与 Agnes 一致。"""
     a = cfg["agnes"]
     base = str(tier.get("endpoint") or "").rstrip("/")
@@ -1704,12 +1760,25 @@ def _newapi_submit(cfg, tier, prompt, seconds, aspect_ratio,
     if (cfg.get("video") or {}).get("prompt_directive", True):
         try:
             import model_prompts
-            directive = model_prompts.build_video_directive(tier, seconds, None)
+            # 🔴 headcount 透传到方言：多人镜把 happywan/muse 的「One subject」
+            #    中性化，避免和人数白名单对冲（ep24 角色数量 bug 跨平台重演）。
+            directive = model_prompts.build_video_directive(
+                tier, seconds, None, headcount=headcount)
             if directive:
+                # 🔴 运行时门禁：方言在 check 门禁之后才拼进来，是检查盲区。
+                #    拼接后立刻复核：多人镜里若还留着「单人主体」措辞，直接拦下，
+                #    不提交——门禁必须是拦人的，不是走过场。
+                conflict = model_prompts.directive_subject_conflict(directive, headcount)
+                if conflict:
+                    die("%s 档的提示词方言里出现「%s」，但本镜有 %s 个角色——"
+                        "两者对冲会让模型压成单角色（ep24 事故）。"
+                        "请更新 model_prompts.py 的方言模板，别在这里放行。"
+                        % (tier.get("name") or tier.get("model"), conflict, headcount))
                 final_prompt = prompt.strip() + "\n\n" + directive
-                info("  提示词方言: %s → %s（%ss）"
+                info("  提示词方言: %s → %s（%ss, %s 角色）"
                      % (model_prompts.model_family(tier),
-                        model_prompts.video_length_class(seconds), seconds))
+                        model_prompts.video_length_class(seconds), seconds,
+                        headcount if headcount is not None else "?"))
         except Exception as e:
             info("  提示词方言注入失败（忽略，用原文）: %s" % str(e)[:100])
     # 🔴 首帧/参考图必须先转公网 URL（通道只收 URL，不收 base64）
@@ -1795,15 +1864,38 @@ def newapi_video_status(cfg, tier, task_id):
 
 
 def newapi_download(url, dst, tier, cfg=None, timeout=600):
-    """下载 new-api 片源：必须带 key（无鉴权 404），urllib 自动跟随 307。"""
-    headers = _tier_headers(tier, cfg)
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
-    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
-    with open(dst, "wb") as f:
-        f.write(raw)
-    return len(raw)
+    """下载 new-api 片源。
+
+    🔴 2026-12-10 实测：new-api 有两种片源 URL——
+      ① 中转自己托管的（model.aihubkit.com）：无鉴权 404，必须带 Bearer key；
+      ② 直链对象存储预签名 URL（apimodel.aihubkit.com，带 X-Amz-* 查询参数）：
+         已经用签名鉴权，再带 Authorization 头反而 400
+         "Only one auth mechanism allowed"。
+    所以先试无鉴权；失败再带 key。urllib 自动跟随 307。
+    """
+    last = None
+    # 🔴 2026-12-11 实测修正：先无鉴权再带 key。
+    #    new-api 有两种片源：① 中转托管 URL（model.aihubkit.com）无鉴权 404、必须带 key；
+    #    ② 307 跳到对象存储预签名 URL（apimodel.aihubkit.com）已带签名鉴权，
+    #       再带 Authorization 头就 400 "Only one auth mechanism allowed"。
+    #    原先只靠 URL 里有没有 X-Amz- 判断，但中转 URL 本身不含签名串、
+    #    是跳转后才变成签名 URL 的，导致误判 → 一律先试无鉴权，失败再带 key。
+    attempts = [{}] + [_tier_headers(tier, cfg)]
+    for headers in attempts:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+            os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+            with open(dst, "wb") as f:
+                f.write(raw)
+            return len(raw)
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code in (400, 401, 403, 404):
+                continue
+            raise
+    raise last if last else RuntimeError("newapi_download failed")
 
 
 # ----------------------------------------------------------------------------- ark / Seedance (火山引擎)
@@ -2018,7 +2110,7 @@ def _tier_is_ark(tier):
 
 def agnes_video_submit(cfg, prompt, seconds, aspect_ratio, first_frame=None,
                        last_frame=None, images=None, audios=None, seed=None,
-                       force_tier=None, force_max_attempts=None):
+                       force_tier=None, force_max_attempts=None, headcount=None):
     """按 video.tiers 的优先级提交：订阅额度 → 免费额度 → 付费。成功一档就记住它。
 
     省钱的两个开关（写在全局配置 video 下）：
@@ -2036,7 +2128,8 @@ def agnes_video_submit(cfg, prompt, seconds, aspect_ratio, first_frame=None,
     tiers = video_tier_list(cfg)
     if not tiers:
         d = _submit_on_tier(cfg, None, prompt, seconds, aspect_ratio,
-                            first_frame, last_frame, images, audios, seed)
+                            first_frame, last_frame, images, audios, seed,
+                            headcount=headcount)
         d["_tier"] = None
         return d
 
@@ -2053,7 +2146,7 @@ def agnes_video_submit(cfg, prompt, seconds, aspect_ratio, first_frame=None,
         tier = tiers[idx]
         d = _submit_on_tier(cfg, tier, prompt, seconds, aspect_ratio,
                             first_frame, last_frame, images, audios, seed,
-                            max_attempts=force_max_attempts)
+                            max_attempts=force_max_attempts, headcount=headcount)
         d["_tier"] = idx
         return d
 
@@ -2089,7 +2182,7 @@ def agnes_video_submit(cfg, prompt, seconds, aspect_ratio, first_frame=None,
         try:
             d = _submit_on_tier(cfg, tier, prompt, seconds, aspect_ratio,
                                 first_frame, last_frame, images, audios, seed,
-                                max_attempts=attempts)
+                                max_attempts=attempts, headcount=headcount)
             if idx != _VIDEO_TIER.get("idx"):
                 info("  视频通道切到第 %d 档：%s（%s）"
                      % (idx + 1, tier["name"], tier["model"]))
@@ -5583,6 +5676,42 @@ def _regen_frame_from_tail(cfg, task, chain_in, exe):
         return False
 
 
+def _shot_face_refs(cfg, paths, sid):
+    """取某一镜要露脸角色的 face_ref.jpg，作为视频通道的参考图。
+
+    🔴 2026-12-13（ep24《一百碗》事故）：视频是独立生成链，只看到「首帧 + 文字」。
+       角色长相一旦在文字里描述得薄，就会在长镜头里漂（猫嫂银灰虎斑 → 棕虎斑）。
+       把 face_ref 一起提交，让模型每一段都有脸可对。
+
+    规则：
+    - 无脸镜（no_faces）一张都不给——给了模型会把脸带进画面；
+    - 只给该镜 cast 里「确实露脸」的角色，参考图上限 3 张（通道限制）；
+    - 群戏镜按 cast 顺序取前 3 个，其余靠文字锁。
+    """
+    story = load_json(paths["shots"], {"shots": []})
+    shot = None
+    for s in (story.get("shots") or []):
+        if s.get("id") == sid:
+            shot = s
+            break
+    if not shot or shot.get("no_faces"):
+        return []
+    cast = list(shot.get("cast") or [])
+    if shot.get("char") and shot["char"] not in cast:
+        cast.insert(0, shot["char"])
+    out = []
+    for name in cast:
+        if not name:
+            continue
+        d = char_dir(paths, name)
+        fref = os.path.join(d, "face_ref.jpg")
+        if os.path.exists(fref) and fref not in out:
+            out.append(fref)
+        if len(out) >= 3:
+            break
+    return out
+
+
 def _submit_one(cfg, task, force_tier=None, force_max_attempts=None):
     a = cfg["agnes"]
     sid = task["shot"]
@@ -5642,9 +5771,22 @@ def _submit_one(cfg, task, force_tier=None, force_max_attempts=None):
         _ft = _tier_at(cfg, force_tier)
         if _ft and _tier_is_newapi(_ft):
             submit_seconds = _clamp_seconds(submit_seconds, _sec_cap_for_tier(_ft))
+    # 🔴🔴 角色参考图必须一起提交（2026-12-13 ep24《一百碗》事故）：
+    #    视频模型是独立生成链，它只看到「首帧 + 文字」。首帧之外角色的长相全靠
+    #    文字硬扛 —— ep24 猫嫂（银灰虎斑）就在第 3 个时间块漂成了棕虎斑，
+    #    因为那一镜的提示词里猫嫂的特征只有薄薄两句话。
+    #    refs 由 do_videos 组任务时预先算好放进 task（避免这里重复读 shots.json）。
+    #    ⚠️ magi2 实测：首帧与参考媒体**不能同时传**（HTTP 400），二选一。
+    #       _newapi_payload 里按档位开关 first_frame_refs 自动处理。
+    refs = task.get("refs") or []
+    if refs:
+        info("%s 附角色参考图 %d 张: %s"
+             % (sid, len(refs), "、".join(os.path.basename(os.path.dirname(x)) for x in refs)))
     d = agnes_video_submit(cfg, task["prompt"], submit_seconds,
                            a.get("aspect_ratio", "9:16"),
-                           first_frame=first, last_frame=last, seed=task.get("seed"),
+                           first_frame=first, last_frame=last, images=refs,
+                           seed=task.get("seed"),
+                           headcount=task.get("headcount"),
                            force_tier=force_tier, force_max_attempts=force_max_attempts)
     vid = d.get("video_id") or d.get("id")
     info("%s 已入队 video_id=%s" % (sid, vid))
@@ -5661,6 +5803,23 @@ def do_videos(cfg, paths, only=None, force=False, wait=False, allow_partial=Fals
     shots = story["shots"]
     if not shots:
         die("script/shots.json 里没有镜头")
+    # 🔴🔴 出片前门禁（2026-12-13 ep24 事故后加）：
+    #    以前 check 只查 JSON 字段在不在，那些字段有没有真的进到「提交给模型的
+    #    提示词」里一个都没查——ep24 于是出了写实人类宴席（S09 串场）、
+    #    猫嫂银灰虎斑漂成棕虎斑（锁脸没逐块重复）、角色数量忽增忽减。
+    #    这里在提交前核对**最终提示词**，有问题直接阻断。
+    #    默认开启；老项目可用 `video.prompt_gate=false` 关掉（存量镜头会大量命中）。
+    _gate_on = (cfg.get("video") or {}).get("prompt_gate", True)
+    if _gate_on:
+        _gate_issues, _gate_warns = do_prompt_gate(cfg, paths)
+        for _w in _gate_warns:
+            info("  · " + _w)
+        if _gate_issues:
+            info("出片前门禁发现 %d 个问题（提示词约束没在位）：" % len(_gate_issues))
+            for _iss in _gate_issues:
+                warn("  · " + _iss)
+            die("出片被门禁拦下：视频提示词缺关键约束，出片必然出角色变脸/串场。"
+                "修法见 references/prompt_gate.md；确认要跳过可设 video.prompt_gate=false")
     # 真人锁定要用：判断这一镜里哪些角色是「人」，视频提示词据此声明。
     chars = {c.get("name"): c for c in (story.get("characters") or [])}
     only_set = set(only.split(",")) if only else None
@@ -5789,6 +5948,17 @@ def do_videos(cfg, paths, only=None, force=False, wait=False, allow_partial=Fals
             # 只有字符/布尔值，可以安全落进 _pending.json。
             "chain_ref": chain_ref,
             "proj_dir": paths["root"] if chain_ref else "",
+            # 🔴 角色参考图（2026-12-13）：视频链除了首帧还要有脸可对。
+            #    这里预先算好，_submit_one 直接取用（不重复读 shots.json）。
+            #    ⚠️ 只有新api 档会用到；magi2 因为「首帧与参考媒体不能同时传」，
+            #    _newapi_payload 会按 first_frame_refs 开关自动二选一。
+            "refs": _shot_face_refs(cfg, paths, sid),
+            # 🔴 本镜露脸角色数（2026-12-13 跨平台检查）：透传给提示词方言，
+            #    多人镜要中性化 happywan/muse 方言里的「One subject」措辞，
+            #    否则方言（门禁之后才拼进去）会和人数白名单对冲。
+            "headcount": (0 if shot.get("no_faces") else
+                          len({c for c in (list(shot.get("cast") or []) +
+                                           ([shot["char"]] if shot.get("char") else [])) if c})),
         })
 
     if not tasks:
@@ -8277,6 +8447,169 @@ def do_seam(cfg, paths, window=0.4):
     return rows
 
 
+def do_prompt_gate(cfg, paths, skip_done=True):
+    """🔴🔴 出片前门禁：核对**最终提交的提示词**里关键约束在不在位。
+
+    2026-12-13（ep24《一百碗》事故）加的。以前 `check` 只查 JSON 字段在不在
+    ——because 有没有、intensity 有没有、scene.angles 写没写，**全过了**，
+    但那些字段有没有真的进到「提交给视频模型的提示词」里，一个都没查。
+    结果 ep24 出片：S09 冒出写实人类宴席街（staging 串场）、
+    猫嫂从银灰虎斑漂成棕虎斑（锁脸没逐块重复）、角色数量忽增忽减。
+
+    这个门禁查的是**拼好的 prompt 字符串**，不是 JSON 字段。
+    有问题直接 die() 阻断出片——门禁必须是拦人的，不是走过场的。
+
+    查五样：
+      1. 人数白名单（Headcount）在不在 —— 少了模型就自由加角色
+      2. 每个出场角色的脸锁/描述在不在 —— 少了角色长相就漂
+      3. 场景锚点在不在 —— 少了模型就串场（ep24 S09 就是这么出的）
+      4. 多时间块时，锁脸是否**逐块重复** —— 只写开头一次，块与块之间不传递
+      5. staging 跨场景雷同 —— stage 复用过度会串场（数据驱动，不写死场景名）
+
+    另外在提交层还有一道**运行时门禁**（_newapi_submit）：方言在 check 之后
+    才拼进 prompt，那里复核多人镜里不会残留「One subject」这类对冲词。
+
+    skip_done=True 时**跳过已经出过片的镜**（clips/<id>.mp4 存在）。
+    已出片的镜不会再重出，拿它来阻断没有意义；
+    而老项目（ep20/ep22）存量镜普遍缺这些约束，全部命中会让人直接放弃门禁。
+    """
+    story = load_json(paths["shots"], {"shots": []})
+    shots = story.get("shots") or []
+    if not shots:
+        return [], []
+    chars = {c.get("name"): c for c in (story.get("characters") or [])}
+    issues = []
+    warns = []
+
+    # 🔴 staging 跨场景雷同索引（第 5 项用）：跨镜比较需要先收集全片的 stage。
+    #    (镜id, scene.id, 归一化stage文本)
+    _stage_index = []
+    for _s in shots:
+        _sc = _s.get("scene") or {}
+        _stage_index.append((_s.get("id") or "?", (_sc.get("id") or "").strip(),
+                             " ".join((_s.get("stage") or "").split())))
+
+    for s in shots:
+        sid = s.get("id") or "?"
+        if skip_done and os.path.exists(os.path.join(paths["clips"], sid + ".mp4")):
+            continue
+        prompt = (s.get("video_prompt") or "")
+        if not prompt.strip():
+            issues.append("%s 没有 video_prompt" % sid)
+            continue
+        cast = list(s.get("cast") or [])
+        if s.get("char") and s["char"] not in cast:
+            cast.insert(0, s["char"])
+        low = prompt.lower()
+
+        # ---- 1. 人数白名单 ----
+        # 双人及以上必须有明确人数；单人镜也要说清「就一个」，否则模型会加路人。
+        if not s.get("no_faces") and cast:
+            if "headcount" not in low:
+                issues.append(
+                    "%s 的视频提示词里没有人数白名单（Headcount）——模型会自己加角色，"
+                    "ep24 就是这么出的错。生成器要把人数句写进 video_prompt" % sid)
+
+        # ---- 2. 每个出场角色都要有长相描述 ----
+        for name in cast:
+            c = chars.get(name) or {}
+            desc = (c.get("desc_en") or c.get("desc") or "").strip()
+            nm = name.lower()
+            has = nm in low
+            if not has and desc:
+                # 提示词里写的是英文长相描述，不是角色名。
+                # 用**相邻词组**判定：单个特征词太松（"seal-point" 在动作描述里
+                # 到处都有），必须有成串的特征才算真的锁住了这个角色。
+                feats = [w.lower() for w in re.findall(r"[A-Za-z\-]+", desc)
+                         if len(w) > 4]
+                grams = [" ".join(feats[i:i + 2]) for i in range(len(feats) - 1)]
+                has = sum(1 for g in grams if g in low) >= 2
+            if not has:
+                issues.append(
+                    "%s 的视频提示词里找不到角色「%s」的长相描述——角色长相会漂"
+                    "（ep24 猫嫂就漂成了棕虎斑）" % (sid, name))
+
+        # ---- 3. 场景锚点 ----
+        scene = s.get("scene") or {}
+        anchor = (scene.get("anchor") or "").strip()
+        if anchor:
+            frag = " ".join(anchor.split())[:45]
+            if frag and frag not in prompt:
+                issues.append(
+                    "%s 的场景锚点没进视频提示词（首帧锚点只管首帧，视频链是另一条）"
+                    "——模型会串场，ep24 S09 就是这么出的写实人类宴席" % sid)
+        else:
+            # 🔴 老项目（ep20/ep22 等）shots.json 里没有 scene.anchor 字段，
+            #    这是结构差异不是质量问题 —— 只提示不报错，避免老项目被误伤。
+            warns.append(
+                "%s 的 scene 没有 anchor 字段，无法核对场景一致性"
+                "（新项目请在生成器里把 anchor 落进 shots.json）" % sid)
+
+        # ---- 4. 多时间块时锁脸要逐块重复 ----
+        blocks = re.findall(r"\[(\d+)-(\d+)s\]", prompt)
+        if len(blocks) >= 2 and cast:
+            # magi2 每块独立生成 → 约束不传递。只在开头出现一次脸锁，
+            # 第二个块起角色就会变脸（ep24 猫嫂银灰虎斑 → 棕虎斑）。
+            # 判定不能靠角色名（提示词里写的是英文长相描述，不是 "maoge"），
+            # 也不能靠单个特征词（"seal-point" 在动作描述里到处都有，会误判通过）。
+            # 要用**相邻词组**：角色的特征必须成串出现在后续块里，才算真的锁住了。
+            idx2 = prompt.find("[" + blocks[1][0] + "-")
+            seg2 = prompt[idx2:] if idx2 > 0 else ""
+            head = prompt[:idx2] if idx2 > 0 else prompt
+            missing = []
+            for name in cast:
+                c = chars.get(name) or {}
+                desc = (c.get("desc_en") or c.get("desc") or "").strip()
+                if not desc:
+                    continue
+                feats = [w.lower() for w in re.findall(r"[A-Za-z\-]+", desc)
+                         if len(w) > 4]
+                # 取全部相邻词组，要求至少 3 组在后续块里成串出现
+                grams = [" ".join(feats[i:i + 2]) for i in range(len(feats) - 1)]
+                if not grams:
+                    continue
+                head_hits = sum(1 for g in grams if g in head.lower())
+                seg_hits = sum(1 for g in grams if g in seg2.lower())
+                # 开头锁得很死、后续块几乎没提 → 约束没传递
+                if head_hits >= 3 and seg_hits < max(2, head_hits // 3):
+                    missing.append(name)
+            if missing:
+                issues.append(
+                    "%s 有 %d 个时间块，但角色「%s」的长相描述只在开头出现一次——"
+                    "magi2 每块独立生成，约束不传递，第二个块起就会变脸"
+                    % (sid, len(blocks), "、".join(missing)))
+
+        # ---- 5. staging 跨场景雷同（串场）----
+        # 🔴 2026-12-13 重写：原规则表写死了 ep24 的 5 个场景名（店堂/后厨/街口/
+        #    评审/店堂相拥），换个剧就完全失效——又一处「走过场」。
+        #    改成数据驱动的通用检测：本镜的 stage 若和「另一个 scene.id」的镜头
+        #    stage 高度雷同（≥0.82），就是 staging 复用过度 → 串场。
+        #    实测：ep24 修复版 0 报；把 S09 的 staging 换成 S07 的事故版能抓到。
+        #    同 scene.id 内雷同正常（共用 staging），不报。
+        #    0.82 阈值留足余量：staging 模板开头天然相似只到 0.70，整段复制 ≥0.95。
+        _stage_txt = next((x[2] for x in _stage_index if x[0] == sid), "")
+        if _stage_txt and len(_stage_txt) >= 40:
+            _my_scene = (scene.get("id") or "").strip()
+            _worst = None
+            for _oid, _o_scene, _o_stage in _stage_index:
+                if _oid == sid or not _o_stage or _o_scene == _my_scene:
+                    continue
+                try:
+                    _ratio = difflib.SequenceMatcher(None, _stage_txt, _o_stage).ratio()
+                except Exception:
+                    continue
+                if _ratio >= 0.82 and (_worst is None or _ratio > _worst[1]):
+                    _worst = (_o_scene, _ratio, _oid)
+            if _worst:
+                issues.append(
+                    "%s 的 staging 和场景「%s」的 %s 高度雷同（相似度 %.2f）——"
+                    "staging 复用过度会串场，视频模型照 staging 画别的场景；"
+                    "换个专属 staging（ep24 S09 就是这么出的写实人类宴席）"
+                    % (sid, _worst[0], _worst[2], _worst[1]))
+
+    return issues, warns
+
+
 def do_audit(cfg, paths):
     """出一份成片审计报告：逐镜核对资产、时长、分辨率、音轨、人声，写 AUDIT.md / audit.json。"""
     exe = have_ffmpeg(cfg)
@@ -9689,8 +10022,32 @@ def do_staging_check(paths):
 
 def cmd_check(args):
     cfg, paths = load_project(args.dir)
-    do_logic_check(cfg, paths)
+    # 🔴 2026-12-13：逻辑门禁原来 sys.exit(1) 直接退出，
+    #    导致后面的提示词门禁根本跑不到 —— 检查只跑了一半，等于走过场。
+    #    改成把逻辑问题收集起来，**两类门禁都跑完再一起报**。
+    _logic_failed = False
+    try:
+        do_logic_check(cfg, paths)
+    except SystemExit:
+        _logic_failed = True
     do_staging_check(paths)
+    # 🔴 提示词门禁：查的是**最终提交的提示词**，不是 JSON 字段。
+    #    以前 check 全绿但出片照样变脸串场——字段在，约束没进提示词。
+    _iss, _warns = do_prompt_gate(cfg, paths)
+    if _iss:
+        print("\n提示词门禁：%d 个问题（这些会导致出片变脸/串场/多角色）" % len(_iss))
+        for _i in _iss:
+            print("  · " + _i)
+    else:
+        print("\n提示词门禁：通过")
+    if _warns:
+        print("提示词门禁提示：%d 条（老项目结构差异，不阻断）" % len(_warns))
+        for _w in _warns[:5]:
+            print("  · " + _w)
+        if len(_warns) > 5:
+            print("  · ...（还有 %d 条）" % (len(_warns) - 5))
+    if _iss or _logic_failed:
+        sys.exit(1)
 
 
 # ----------------------------------------------------------------------------- auto

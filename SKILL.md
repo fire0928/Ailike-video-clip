@@ -7,7 +7,7 @@ metadata:
   description_zh: 【Ailike Video Clip】一句话创意自动做成有对白、会说话的竖屏短剧。全流程 15 步：写剧本、分镜、角色定妆、场景板、逐镜首帧、批量出视频、配乐音效字幕、合成成片，人脸全程锁死不怕换脸。按视频模型自动切换镜头语言（SD / magi2 / happywan / Agnes 各有方言），支持 45 秒长镜头尾帧接力。视频走云端算力，不占本地显卡。适合做催泪短剧、漫剧、系列连续剧，也支持同系列多集复用同一张脸。
   description_en: [Ailike Video Clip] Turn a one-line idea into a vertical short drama with real dialogue. A 15-stage pipeline handles scripting, storyboarding, character sheets, scene boards, first frames, batch video generation, music, sound effects, subtitles and final cut — with character faces locked across every shot so nobody switches faces mid-story. Camera language adapts to each video model (SD / magi2 / happywan / Agnes); 45-second long takes are supported via last-frame handoff. Video runs on cloud GPUs, so no local hardware needed. Great for tearjerkers, anime shorts and serialized episodes that reuse the same face across episodes.
   agent_created: true
-  version: 2.3.0
+  version: 2.3.1
 ---
 
 # Ailike Video Clip · 一句话成片
@@ -2312,6 +2312,19 @@ python tools/git_sync.py status            # 本地 / 远端状态对照
 
 `--bump` 不带参数就按规则自动算下一个版本号；带值则校验格式，
 写 `2.0.10` / `1.37.0` 会被直接拦下。规则实现在 `tools/version_rule.py`（唯一真源）。
+
+## v2.3.1（2026-12-14）
+
+- 🔴 **出片前提示词门禁**（`scripts/ac.py::do_prompt_gate`）：提交视频前查最终提示词的五样关键约束
+  （人数白名单 / 角色长相 / 场景锚点 / 多时间块逐块锁脸 / staging 跨场景雷同），缺一样直接拦下，
+  不再「检查全绿但成片角色乱变」。老项目可用 `video.prompt_gate=false` 关掉。起因 ep24《一百碗》
+  出片事故（S09 串成写实人类宴席、猫嫂变脸、角色数量忽增忽减）。详见 `references/prompt_gate.md`。
+- 🔴 **运行时方言门禁**：happywan / muse 的提示词方言原写死 `One subject`，
+  会在主门禁之后拼进提示词、和人数白名单对冲 → 多人镜自动中性化主体措辞，
+  拼接后立刻复核，发现对冲词不提交。四个平台（Agnes / 火山 Ark / MAGI-2 / newapi）交叉核查已过。
+- **magi2 方言按实测调优**：改成带时间码的多镜头硬切脚本（官方实测切点误差 ≤0.1s），
+  运镜数上限 2→3，动作 / 声音 / 台词绑在同一时间点。
+- 新增 `tools/check_prompt_gate.py`（不依赖具体剧集的 25 项门禁自检），发版前必跑。
 
 ## v2.2.0（2026-11-13）
 
