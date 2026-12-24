@@ -7,7 +7,7 @@ metadata:
   description_zh: 【Ailike Video Clip】一句话创意自动做成有对白、会说话的竖屏短剧。全流程 15 步：写剧本、分镜、角色定妆、场景板、逐镜首帧、批量出视频、配乐音效字幕、合成成片，人脸全程锁死不怕换脸。按视频模型自动切换镜头语言（SD / magi2 / happywan / Agnes 各有方言），支持 45 秒长镜头尾帧接力。视频走云端算力，不占本地显卡。适合做催泪短剧、漫剧、系列连续剧，也支持同系列多集复用同一张脸。
   description_en: [Ailike Video Clip] Turn a one-line idea into a vertical short drama with real dialogue. A 15-stage pipeline handles scripting, storyboarding, character sheets, scene boards, first frames, batch video generation, music, sound effects, subtitles and final cut — with character faces locked across every shot so nobody switches faces mid-story. Camera language adapts to each video model (SD / magi2 / happywan / Agnes); 45-second long takes are supported via last-frame handoff. Video runs on cloud GPUs, so no local hardware needed. Great for tearjerkers, anime shorts and serialized episodes that reuse the same face across episodes.
   agent_created: true
-  version: 2.3.1
+  version: 2.3.2
 ---
 
 # Ailike Video Clip · 一句话成片
@@ -2312,6 +2312,10 @@ python tools/git_sync.py status            # 本地 / 远端状态对照
 
 `--bump` 不带参数就按规则自动算下一个版本号；带值则校验格式，
 写 `2.0.10` / `1.37.0` 会被直接拦下。规则实现在 `tools/version_rule.py`（唯一真源）。
+
+## v2.3.2（2026-12-24）
+
+- **许可声明升级 MITNC-1.0（NO CLAUDE）**：LICENSE 由 MIT 改为 MIT + NO CLAUDE License 并附爱莱客补充条款，禁止 Anthropic、Claude 及任何相关客户端（含 Claude Code / Desktop / API / 第三方 Claude 客户端）与用户使用、读取、修改、分发本项目代码与文档；衍生作品必须继续保留该限制。按 OSI 定义属 source-available，非 OSI 开源许可；对其余个人与企业仍维持 MIT 式自由使用与商用。
 
 ## v2.3.1（2026-12-14）
 

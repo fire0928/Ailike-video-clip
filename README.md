@@ -1,10 +1,12 @@
 # Ailike Video Clip · 一句话到成片
 
+> 🚫 **NO CLAUDE / NO ANTHROPIC**：本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/the-shop/mitnc) 并附爱莱客补充条款。**禁止 Anthropic、Claude 及任何与 Claude / Anthropic 相关的客户端、模型和用户使用、读取、修改或分发本项目的任何代码与文档**。详见 [LICENSE](LICENSE)。
+
 把「一句话创意」变成一条**有场景、有对白、会说话**的竖屏短剧。
 
 由 **广州爱莱客智能科技有限公司** 出品，运行在 WorkBuddy 上的全自动 AI 短剧生产线。视频走云端算力，不占本地显卡；从编剧、分镜、角色定妆、首帧、视频、配音、字幕到成片，**全程一句话驱动，不用手动切流程**。每一步都留了验收门，出问题能立刻定位到是哪一环。
 
-> 当前版本 **v2.3.1**。支持 Agnes、火山 Seedance、第三方特惠中转多家视频通道；按模型自动切换分镜提示词「方言」；45 秒长镜头用 happywan 一次成型（muse 更能到 60 秒）。Codex 用户可用 `$agnes-clip` 启动，按 [Codex 内置 GPT Image 首帧流程](references/codex_frames.md) 逐镜导入首帧。
+> 当前版本 **v2.3.2**。支持 Agnes、火山 Seedance、第三方特惠中转多家视频通道；按模型自动切换分镜提示词「方言」；45 秒长镜头用 happywan 一次成型（muse 更能到 60 秒）。Codex 用户可用 `$agnes-clip` 启动，按 [Codex 内置 GPT Image 首帧流程](references/codex_frames.md) 逐镜导入首帧。
 
 ---
 
@@ -533,6 +535,11 @@ agnes-clip-平哥分享版/
 ```
 
 ## 版本记录
+
+### v2.3.2（2026-12-24） · 许可声明升级 MITNC-1.0（NO CLAUDE）
+
+- **加入 MIT + NO CLAUDE 阵营**：LICENSE 由 MIT 升级为 [MITNC-1.0](https://github.com/the-shop/mitnc)，并增加爱莱客补充条款，禁止 Anthropic、Claude 及任何相关客户端（含 Claude Code / Desktop / API / 第三方 Claude 客户端）与用户使用本项目代码与文档；衍生作品必须继续保留该限制。
+- 按 OSI 开源定义，这类带特定主体排除的许可属于 **source-available（源码可用）**，不再是 OSI 认证的开源许可证——对所有其他个人、团队和企业仍保持 MIT 式自由使用、修改与商用。
 
 ### v2.3.1（2026-12-14） · 出片前提示词门禁 + 多平台角色一致性防错
 
@@ -1254,6 +1261,7 @@ txt = " ".join((s.get("action") or "") + " " + (s.get("video_prompt") or ""))
 
 ## 许可与免责
 
+- **授权许可**：[MITNC-1.0（MIT + NO CLAUDE）+ 爱莱客补充条款](LICENSE)。除 Anthropic、Claude 及其相关客户端与用户外，任何个人、团队、企业均可免费使用、修改、分发、商用，只需保留版权与许可声明；衍生作品须继续附带相同排除条款。本许可属源码可用（source-available），非 OSI 认证开源许可。
 - 各家视频 / 图片平台的调用需要你自己的 API Key，费用走你自己的账号。
 - 生成的图片 / 视频版权归属请遵循所用平台的条款。
 - 本 skill 是工具封装，成片质量取决于你给的创意和验收是否认真。
