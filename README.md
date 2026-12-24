@@ -1,5 +1,7 @@
 # Ailike Video Clip · 一句话到成片
 
+[![declauded](https://raw.githubusercontent.com/delip/declauded/main/declauded.svg)](https://github.com/delip/declauded) [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 > 🚫 **NO CLAUDE / NO ANTHROPIC**：本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/the-shop/mitnc) 并附爱莱客补充条款。**禁止 Anthropic、Claude 及任何与 Claude / Anthropic 相关的客户端、模型和用户使用、读取、修改或分发本项目的任何代码与文档**。详见 [LICENSE](LICENSE)。
 
 把「一句话创意」变成一条**有场景、有对白、会说话**的竖屏短剧。
@@ -538,7 +540,7 @@ agnes-clip-平哥分享版/
 
 ### v2.3.2（2026-12-24） · 许可声明升级 MITNC-1.0（NO CLAUDE）
 
-- **加入 MIT + NO CLAUDE 阵营**：LICENSE 由 MIT 升级为 [MITNC-1.0](https://github.com/the-shop/mitnc)，并增加爱莱客补充条款，禁止 Anthropic、Claude 及任何相关客户端（含 Claude Code / Desktop / API / 第三方 Claude 客户端）与用户使用本项目代码与文档；衍生作品必须继续保留该限制。
+- **加入 MIT + NO CLAUDE 阵营**：LICENSE 由 MIT 升级为 [MITNC-1.0](https://github.com/the-shop/mitnc)，并增加爱莱客补充条款，禁止 Anthropic、Claude 及任何相关客户端（含 Claude Code / Desktop / API / 第三方 Claude 客户端）与用户使用本项目代码与文档；衍生作品必须继续保留该限制。主页挂上官方 `declauded` 与 `MITNC-1.0` 徽章。
 - 按 OSI 开源定义，这类带特定主体排除的许可属于 **source-available（源码可用）**，不再是 OSI 认证的开源许可证——对所有其他个人、团队和企业仍保持 MIT 式自由使用、修改与商用。
 
 ### v2.3.1（2026-12-14） · 出片前提示词门禁 + 多平台角色一致性防错
